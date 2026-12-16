@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread, current_thread
 from time import monotonic
 import unittest
 from unittest.mock import patch
@@ -24,7 +24,7 @@ import uvicorn
 
 from backend.app import create_app
 from backend.project_store import ProjectStore
-from studio_core.audio import live_recorder as live, pitch_tuner
+from studio_core.audio import live_recorder as live, offline_synth, pitch_tuner
 from studio_core.audio.offline_synth import render_blueprint_to_files
 from studio_core.audio.remix import remix_source
 from studio_core.audio_qa_gate import run_audio_qa_gate
@@ -255,6 +255,74 @@ class DryOwnerActivationTest(unittest.TestCase):
                 self.assertEqual(sha(safe_read_bytes(flow / "owned-handoff", "vocal_dry.wav")), sha(punch_raw))
                 self.assertEqual(sha(safe_read_bytes(flow / "owned-handoff", "bgm_master.wav")), wet_hash)
 
+
+    def test_owned_master_write_failure_joins_writers_and_preserves_committed_audio(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            projects, models = root / "projects", root / "models"
+            models.mkdir()
+            settings = {"MUSEWISH_DATA_ROOT": str(root), "MUSEWISH_MODELS_DIR": str(models),
+                        "MUSEWISH_PROJECTS_DIR": str(projects), "MUSEWISH_CONTROL_DIR": str(root / "control"),
+                        "MUSEWISH_LOCAL_GPU_URL": "http://127.0.0.1:19999"}
+            with patch.dict(os.environ, settings):
+                store = ProjectStore(projects)
+                app = create_app(projects_dir=projects, local_gpu_url=settings["MUSEWISH_LOCAL_GPU_URL"])
+                with loopback(app) as request:
+                    pid = self.json(request, "POST", "/api/wish", WISH)["project"]["project_id"]
+                    api = f"/api/projects/{pid}"
+                    original = offline_synth._write_stereo_pcm16
+                    cold_writes = []
+
+                    def cold_order(directory, name, samples, rate):
+                        original(directory, name, samples, rate)
+                        cold_writes.append((name, current_thread().name))
+
+                    with patch.object(offline_synth, "_write_stereo_pcm16", cold_order):
+                        self.json(request, "POST", api + "/render", RENDER)
+                    self.assertEqual(len(cold_writes), 10)
+                    self.assertEqual(cold_writes[-1][0], "master.wav")
+                    self.assertFalse(cold_writes[-1][1].startswith("stem_"))
+                    prior = store.load_project(pid)
+                    cred = prior.render_manifests["audio"]
+                    project_audio = projects / pid / "audio"
+                    before = {child.name for child in project_audio.iterdir()}
+                    original_master = sha(safe_read_bytes(project_audio / cred["generation_id"], "master.wav"))
+                    self.assertEqual(original_master, cred["master"]["sha256"])
+
+                    pitch = self.json(request, "GET", api + "/vocal-pitch")
+                    unlocked = {sec.id for sec in prior.blueprint.sections if not sec.locked}
+                    blob = next(b for b in pitch["blobs"]
+                                if b["section"] in unlocked and 25 <= round(b["center"]) <= 99)
+                    saw_stem = Event()
+                    concurrent = []
+                    finished = []
+
+                    def fail_owned_master(directory, name, samples, rate):
+                        if name == "master.wav":
+                            concurrent.append((current_thread().name, saw_stem.wait(10)))
+                            raise OSError("Synthetic staged master write failure")
+                        saw_stem.set()
+                        original(directory, name, samples, rate)
+                        finished.append(name)
+
+                    with patch.object(offline_synth, "_write_stereo_pcm16", fail_owned_master):
+                        status, payload = request("POST", api + "/vocal-tune",
+                                                  {"revision": prior.revision, "section": blob["section"],
+                                                   "blob": blob["id"], "target": round(blob["center"]) + 1,
+                                                   "strength": .7})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(json.loads(payload)["detail"], "Synthetic staged master write failure")
+                    self.assertEqual(len(concurrent), 1)
+                    thread, overlapped = concurrent[0]
+                    self.assertTrue(thread.startswith("stem_") and overlapped)
+                    self.assertEqual(set(finished), {f"{name}.wav" for name in cred["stems"]})
+                    latest = store.load_project(pid)
+                    self.assertEqual(latest.revision, prior.revision)
+                    self.assertEqual(latest.artifacts, prior.artifacts)
+                    self.assertEqual(latest.render_manifests, prior.render_manifests)
+                    self.assertEqual({child.name for child in project_audio.iterdir()}, before)
+                    self.assertEqual(sha(safe_read_bytes(project_audio / cred["generation_id"], "master.wav")),
+                                     original_master)
 
 if __name__ == "__main__":
     unittest.main()
