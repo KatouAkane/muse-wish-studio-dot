@@ -342,6 +342,108 @@
     };
   }
 
+  // frontend/src/interactions/note-capture.ts
+  var MAX_HELD_NOTES = 24;
+  var MAX_TAKE_NOTES = 256;
+  var MAX_TRACK_NOTES = 4096;
+  var STEPS_PER_QUARTER = 4;
+  var KEY_CODES = "KeyZ KeyS KeyX KeyD KeyC KeyV KeyG KeyB KeyH KeyN KeyJ KeyM KeyQ Digit2 KeyW Digit3 KeyE KeyR Digit5 KeyT Digit6 KeyY Digit7 KeyU".split(" ");
+  function keyboardPitch(code) {
+    const index = KEY_CODES.indexOf(code);
+    return index < 0 ? null : 48 + index;
+  }
+  function midiNote(data) {
+    if (!data || data.length !== 3) return null;
+    const [status, first, second] = [data[0], data[1], data[2]];
+    if (!Number.isInteger(status) || status < 128 || status > 239 || ![first, second].every((v) => Number.isInteger(v) && v >= 0 && v <= 127)) return null;
+    const type = status >> 4, channel = status & 15;
+    if (type === 11 && (first === 120 || first === 123)) return { type: "clear", channel };
+    if (type !== 8 && type !== 9) return null;
+    if (first < 24 || first > 96) return null;
+    return { type: type === 8 || second === 0 ? "off" : "on", channel, pitch: first, velocity: second };
+  }
+  var PianoTake = class {
+    constructor(bpm, totalSteps, originBeat, started) {
+      this.bpm = bpm;
+      this.totalSteps = totalSteps;
+      this.originBeat = originBeat;
+      this.started = started;
+      this.latest = started;
+    }
+    held = /* @__PURE__ */ new Map();
+    ended = [];
+    latest;
+    position(at) {
+      this.latest = Math.max(this.latest, Number.isFinite(at) ? at : this.latest);
+      return (this.originBeat + (this.latest - this.started) * this.bpm / 6e4) * STEPS_PER_QUARTER;
+    }
+    on(id, pitch, velocity, at) {
+      if (this.held.has(id) || this.held.size >= MAX_HELD_NOTES || this.ended.length + this.held.size >= MAX_TAKE_NOTES || !Number.isInteger(pitch) || pitch < 24 || pitch > 96 || !Number.isInteger(velocity) || velocity < 1 || velocity > 127) return false;
+      const start = Math.floor(this.position(at) + 1e-9);
+      if (start < 0 || start >= this.totalSteps) return false;
+      this.held.set(id, { pitch, velocity, start });
+      return true;
+    }
+    off(id, at) {
+      const note = this.held.get(id);
+      if (!note) return;
+      this.held.delete(id);
+      const end = Math.min(this.totalSteps, note.start + 16, Math.max(note.start + 1, Math.round(this.position(at))));
+      this.ended.push({ pitch: note.pitch, velocity: note.velocity, beat: note.start / 4, duration: (end - note.start) / 4 });
+    }
+    release(prefix, at) {
+      for (const id of this.held.keys()) if (id.startsWith(prefix)) this.off(id, at);
+    }
+    finish(at) {
+      this.release("", at);
+      return [...this.ended].sort((a, b) => a.beat - b.beat || a.pitch - b.pitch);
+    }
+  };
+  function scopeMatches(scope, project, section, ignoreOwnBusy) {
+    if (!ignoreOwnBusy && scope.state.busy || scope.state.jobPending || scope.rollDrag.mode || scope.state.activeTab !== "pianoroll" || scope.state.activeSectionId !== section.id || scope.state.currentProject !== project || section.locked) return false;
+    const save = scope.getPendingSaveState();
+    return !save.dirty && !save.patch && !save.hasConflict && !save.hasInFlight && !scope._resolveInFlight;
+  }
+  function capturePin(scope) {
+    const { state } = scope;
+    const project = state.currentProject, section = scope.getActiveSection(), bp = scope.getBlueprint();
+    if (!project || !section || !bp || !scopeMatches(scope, project, section, false)) return null;
+    const track = scope.rollTrackName(), layer = state.rollLayer;
+    const tr = bp.tracks_mix?.find((t) => t.name === track);
+    if (track === "chords" || track === "drums" || track !== "vocal" && (!tr || tr.role === "drums" || tr.role === "perc")) return null;
+    const bpm = Number(bp.bpm), meter = String(bp.time_sig || "4/4");
+    const steps = section.bars * scope.barLength(bp) * 4;
+    const sandbox = project.isSandbox === true;
+    if (!project.project_id || !project.active_variant || !sandbox && (!Number.isSafeInteger(project.revision) || project.revision < 0) || !Number.isFinite(bpm) || bpm <= 0 || bpm > 400 || !Number.isSafeInteger(steps) || steps < 1 || steps > 4096) return null;
+    const notes = scope.rollEvents(section);
+    if (!Array.isArray(notes) || notes.length >= MAX_TRACK_NOTES) return null;
+    const field = track === "vocal" ? "melody_notes" : track === "bass" ? "bass_notes" : track === "arp" ? "arp_notes" : null;
+    return {
+      project,
+      section,
+      projectId: project.project_id,
+      sectionId: section.id,
+      variant: project.active_variant,
+      revision: project.revision,
+      generation: scope._viewGen,
+      sandbox,
+      layer,
+      track,
+      field,
+      bpm,
+      meter,
+      steps,
+      fingerprint: JSON.stringify(notes)
+    };
+  }
+  function captureStillCurrent(scope, pin, compareNotes = false, ignoreOwnBusy = false) {
+    const bp = scope.getBlueprint();
+    return Boolean(bp && scopeMatches(scope, pin.project, pin.section, ignoreOwnBusy) && scope.getActiveSection() === pin.section && pin.project.project_id === pin.projectId && pin.project.active_variant === pin.variant && pin.project.revision === pin.revision && scope._viewGen === pin.generation && scope.state.rollLayer === pin.layer && scope.rollTrackName() === pin.track && Number(bp.bpm) === pin.bpm && String(bp.time_sig || "4/4") === pin.meter && pin.section.bars * scope.barLength(bp) * 4 === pin.steps && (!compareNotes || JSON.stringify(scope.rollEvents(pin.section)) === pin.fingerprint));
+  }
+  function validCapturedNotes(notes, steps) {
+    return notes.length > 0 && notes.length <= MAX_TAKE_NOTES && notes.every((n) => Number.isInteger(n.pitch) && n.pitch >= 24 && n.pitch <= 96 && Number.isInteger(n.velocity) && n.velocity >= 1 && n.velocity <= 127 && Number.isInteger(n.beat * 4) && n.beat >= 0 && Number.isInteger(n.duration * 4) && n.duration >= 0.25 && n.duration <= 4 && (n.beat + n.duration) * 4 <= steps);
+  }
+
   // frontend/src/actions.ts
   function installActions(scope) {
     const { global, synth, state } = scope;
@@ -752,6 +854,41 @@
         setBusy(false);
       }
     }
+    async function commitCapturedNotes(pin, notes) {
+      if (!captureStillCurrent(scope, pin, true) || !validCapturedNotes(notes, pin.steps)) return "stale";
+      const prior = rollEvents(pin.section);
+      if (prior.length + notes.length > MAX_TRACK_NOTES) return "stale";
+      const merged = [...prior, ...notes].sort((a, b) => a.beat - b.beat);
+      if (pin.sandbox) {
+        if (pin.field) pin.section[pin.field] = merged;
+        else (pin.section.track_notes ??= {})[pin.track] = merged;
+        synth.setBlueprint(getBlueprint());
+        scope.drawPianoRoll();
+        scope.renderPreviewTab();
+        emitChange("note-capture");
+        return "sandbox";
+      }
+      try {
+        const res = await apiRequest("/api/projects/" + encodeURIComponent(pin.projectId) + "/pattern-sync", {
+          method: "POST",
+          body: {
+            section_id: pin.sectionId,
+            expected_revision: pin.revision,
+            track_name: pin.track,
+            direction: "notes_to_dsl",
+            melody_notes: merged
+          }
+        });
+        const next = res?.project;
+        if (res?.project_id !== pin.projectId || res.section_id !== pin.sectionId || res.track_name !== pin.track || next?.project_id !== pin.projectId || next.active_variant !== pin.variant || next.revision !== pin.revision + 1) return "unchecked";
+        if (!captureStillCurrent(scope, pin, true)) return "saved-other-view";
+        applyProjectResponse(res, false);
+        return "saved";
+      } catch (error) {
+        const code = error?.status;
+        return code === 409 || code === 404 ? "conflict" : "unchecked";
+      }
+    }
     async function renderAudio(opts = {}) {
       if (!await ensureSavedBeforeAction("离线渲染", opts)) return { aborted: true, reason: "save_failed" };
       const pid = await ensurePersistedProject();
@@ -887,7 +1024,7 @@
         setBusy(false);
       }
     }
-    return { refreshBootstrap, refreshProjectsList, selectProject, deleteCurrentProject, submitWish, switchVariant, auditionVariant, toggleSectionLock, rewishSection, rerollTrack, runProsodyFix, syncPatternDsl, renderAudio, exportBundle, uploadStyleDnaFiles, submitHumWavBlob };
+    return { refreshBootstrap, refreshProjectsList, selectProject, deleteCurrentProject, submitWish, switchVariant, auditionVariant, toggleSectionLock, rewishSection, rerollTrack, runProsodyFix, syncPatternDsl, commitCapturedNotes, renderAudio, exportBundle, uploadStyleDnaFiles, submitHumWavBlob };
   }
 
   // frontend/src/save-context.ts
@@ -2523,6 +2660,274 @@
     return { startVisualAnimationLoop, drawXyPad, setupXyPadEvents };
   }
 
+  // frontend/src/interactions/live-note-input.ts
+  function installLiveNoteInput(scope, canvas) {
+    const { global, state, byId } = scope, doc = global.document;
+    const keys = byId("note-input-keys"), connect = byId("note-input-midi"), device = byId("note-input-port");
+    const start = byId("note-input-start"), stop = byId("note-input-stop"), keep = byId("note-input-keep");
+    const discard = byId("note-input-discard"), status = byId("note-input-status");
+    if (!keys || !connect || !device || !start || !stop || !keep || !discard || !status) return;
+    let keyboard = false, access = null, port = null, granting = false, grantEpoch = 0, selectionEpoch = 0;
+    const heldKeys = /* @__PURE__ */ new Set(), heldMidi = /* @__PURE__ */ new Set();
+    let recording = null;
+    let draft = null;
+    let saving = false, blocked = false;
+    const clock = () => global.performance.now();
+    const eventClock = (ev) => Math.max(0, Math.min(clock(), ev.timeStamp));
+    function describe(message) {
+      if (message !== void 0) status.textContent = message;
+      const current = Boolean(draft && !blocked && captureStillCurrent(scope, draft.pin, true));
+      start.disabled = saving || Boolean(draft || recording) || !keyboard && !port || !capturePin(scope);
+      stop.disabled = !recording || saving;
+      keep.disabled = !current || saving;
+      discard.disabled = !recording && !draft || saving;
+      keys.setAttribute("aria-pressed", String(keyboard));
+      connect.setAttribute("aria-pressed", String(Boolean(access)));
+      connect.disabled = granting || typeof global.navigator.requestMIDIAccess !== "function";
+      status.dataset.phase = saving ? "saving" : recording ? "recording" : draft ? current ? "review" : "stale" : "idle";
+    }
+    function stopTake(at, message) {
+      if (!recording) return;
+      const { pin, take } = recording;
+      recording = null;
+      const notes = take.finish(at);
+      draft = notes.length ? { pin, notes } : null;
+      const current = draft && captureStillCurrent(scope, pin, true);
+      describe(draft ? current ? message ?? "待保留 " + notes.length + " 音 · " + pin.sectionId + " / " + pin.track : "目标已变化，片段未写入。请放弃后重新录制。" : "没有录到音符。");
+    }
+    function refresh() {
+      if (recording && !captureStillCurrent(scope, recording.pin)) stopTake(clock());
+      else describe(!saving && draft && !blocked && !captureStillCurrent(scope, draft.pin, true) ? "目标已变化，片段未写入。" : void 0);
+    }
+    function noteOn(id, pitch, velocity, at) {
+      if (doc.hidden || state.activeTab !== "pianoroll") return;
+      if (recording && !captureStillCurrent(scope, recording.pin)) stopTake(at);
+      recording?.take.on(id, pitch, velocity, at);
+      try {
+        scope.synth.previewNote(pitch, scope.rollTrackName());
+      } catch {
+      }
+    }
+    function noteOff(id, at) {
+      if (recording && !captureStillCurrent(scope, recording.pin)) stopTake(at);
+      else recording?.take.off(id, at);
+    }
+    function clearKeys(at) {
+      heldKeys.clear();
+      recording?.take.release("k:", at);
+    }
+    function clearMidi(at, prefix = "m:") {
+      for (const id of heldMidi) if (id.startsWith(prefix)) heldMidi.delete(id);
+      recording?.take.release(prefix, at);
+    }
+    keys.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
+      keyboard = !keyboard;
+      if (keyboard) canvas.focus({ preventScroll: true });
+      else {
+        clearKeys(clock());
+        if (!port) stopTake(clock());
+      }
+      describe(keyboard ? "键盘已启用。保持卷帘有焦点才能演奏。" : void 0);
+    });
+    canvas.addEventListener("keydown", (ev) => {
+      if (!keyboard || doc.activeElement !== canvas || ev.repeat || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey || doc.hidden) return;
+      const pitch = keyboardPitch(ev.code), id = "k:" + ev.code;
+      if (pitch === null || heldKeys.has(id)) return;
+      ev.preventDefault();
+      heldKeys.add(id);
+      noteOn(id, pitch, 94, eventClock(ev));
+    });
+    canvas.addEventListener("keyup", (ev) => {
+      const id = "k:" + ev.code;
+      if (!heldKeys.delete(id)) return;
+      ev.preventDefault();
+      noteOff(id, eventClock(ev));
+    });
+    canvas.addEventListener("blur", () => clearKeys(clock()));
+    function midiMessage(ev) {
+      if (ev.currentTarget !== port || doc.hidden || state.activeTab !== "pianoroll") return;
+      const msg = midiNote(ev.data);
+      if (!msg) return;
+      const prefix = "m:" + msg.channel + ":", at = eventClock(ev);
+      if (msg.type === "clear") {
+        clearMidi(at, prefix);
+        return;
+      }
+      const id = prefix + msg.pitch;
+      if (msg.type === "off") {
+        heldMidi.delete(id);
+        noteOff(id, at);
+        return;
+      }
+      if (heldMidi.has(id) || heldMidi.size >= 24) return;
+      heldMidi.add(id);
+      noteOn(id, msg.pitch, msg.velocity, at);
+    }
+    function detachMidi() {
+      const old = port;
+      port = null;
+      selectionEpoch++;
+      if (!old) return;
+      old.removeEventListener("midimessage", midiMessage);
+      void old.close().catch(() => {
+      });
+      clearMidi(clock());
+    }
+    function updateDevices() {
+      const selected = port?.id || "";
+      if (port?.state === "disconnected") {
+        detachMidi();
+        if (!keyboard) stopTake(clock());
+      }
+      const choices = Array.from(access?.inputs.values() || []).filter((input) => input.state === "connected").slice(0, 32);
+      const placeholder = doc.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "选择 MIDI 输入";
+      device.replaceChildren(placeholder);
+      for (const [i, input] of choices.entries()) {
+        const option = doc.createElement("option");
+        option.value = input.id;
+        option.textContent = (input.name || "MIDI " + (i + 1)).slice(0, 80);
+        device.appendChild(option);
+      }
+      device.hidden = !access;
+      device.disabled = !access || !choices.length;
+      device.value = port && choices.some((input) => input.id === selected) ? selected : "";
+      describe();
+    }
+    function closeAccess() {
+      grantEpoch++;
+      granting = false;
+      detachMidi();
+      access?.removeEventListener("statechange", updateDevices);
+      access = null;
+      updateDevices();
+    }
+    connect.addEventListener("click", async (ev) => {
+      if (!ev.isTrusted || granting || typeof global.navigator.requestMIDIAccess !== "function") return;
+      if (access) {
+        closeAccess();
+        if (!keyboard) stopTake(clock());
+        describe("MIDI 输入已断开。");
+        return;
+      }
+      granting = true;
+      const epoch = ++grantEpoch;
+      describe("请求浏览器 MIDI 权限…");
+      try {
+        const allowed = await global.navigator.requestMIDIAccess({ sysex: false });
+        if (epoch !== grantEpoch) return;
+        access = allowed;
+        access.addEventListener("statechange", updateDevices);
+        updateDevices();
+        describe("请选择一个 MIDI 设备。不读取输出或系统专用消息。");
+      } catch {
+        if (epoch === grantEpoch) describe("浏览器未授予 MIDI 权限。键盘仍可用。");
+      } finally {
+        if (epoch === grantEpoch) {
+          granting = false;
+          describe();
+        }
+      }
+    });
+    device.addEventListener("change", async (ev) => {
+      if (!ev.isTrusted || !access) return;
+      const requested = access.inputs.get(device.value);
+      if (requested === port) return;
+      detachMidi();
+      if (!requested || requested.state !== "connected") {
+        if (!keyboard) stopTake(clock());
+        updateDevices();
+        return;
+      }
+      const epoch = selectionEpoch;
+      port = requested;
+      try {
+        await requested.open();
+        if (epoch !== selectionEpoch || port !== requested || requested.state !== "connected") return;
+        requested.addEventListener("midimessage", midiMessage);
+        describe("MIDI 输入已连线。录音前请点开始。");
+      } catch {
+        if (epoch === selectionEpoch && port === requested) {
+          detachMidi();
+          if (!keyboard) stopTake(clock());
+          updateDevices();
+          describe("无法打开此 MIDI 设备。");
+        }
+      }
+    });
+    start.addEventListener("click", (ev) => {
+      if (!ev.isTrusted || saving || draft || recording || !keyboard && !port) return;
+      const pin = capturePin(scope);
+      if (!pin) return;
+      const t = state.transport;
+      const cursor = t.playing && t.playingSectionId === pin.sectionId && Number.isFinite(t.sectionBeat) ? t.sectionBeat : 0;
+      const origin = Math.min((pin.steps - 1) / 4, Math.max(0, cursor));
+      heldKeys.clear();
+      heldMidi.clear();
+      recording = { pin, take: new PianoTake(pin.bpm, pin.steps, origin, clock()) };
+      if (keyboard) canvas.focus({ preventScroll: true });
+      describe("正在录制 · " + pin.sectionId + " / " + pin.track + "；停止后可保留或放弃。");
+    });
+    stop.addEventListener("click", (ev) => {
+      if (ev.isTrusted) stopTake(clock());
+    });
+    discard.addEventListener("click", (ev) => {
+      if (!ev.isTrusted || saving) return;
+      recording = null;
+      draft = null;
+      blocked = false;
+      heldKeys.clear();
+      heldMidi.clear();
+      describe("已放弃本地片段。");
+    });
+    keep.addEventListener("click", async (ev) => {
+      if (!ev.isTrusted || !draft || saving || blocked) return;
+      const { pin, notes } = draft;
+      if (!captureStillCurrent(scope, pin, true)) {
+        refresh();
+        return;
+      }
+      saving = true;
+      describe("保存到原选定乐段和音轨…");
+      let outcome = "unchecked";
+      try {
+        outcome = await scope.commitCapturedNotes(pin, notes);
+      } catch {
+      }
+      saving = false;
+      if (outcome === "saved" || outcome === "sandbox" || outcome === "saved-other-view") draft = null;
+      else blocked = true;
+      describe({
+        saved: "已保留到原乐段。",
+        sandbox: "已保留在本页沙盒，未创建工程。",
+        stale: "目标或音符已变化，未写入。",
+        conflict: "服务器版本冲突，未覆盖原工程。",
+        unchecked: "未能确认保存；请刷新原工程核对，不会自动重试。",
+        "saved-other-view": "原乐段已保存；未替换当前视图。"
+      }[outcome]);
+    });
+    doc.addEventListener("visibilitychange", () => {
+      if (doc.hidden) {
+        clearKeys(clock());
+        clearMidi(clock());
+        stopTake(clock(), "录入已暂停。片段仅保存在此页。");
+      } else refresh();
+    });
+    global.addEventListener("pagehide", () => {
+      keyboard = false;
+      recording = null;
+      draft = null;
+      blocked = false;
+      heldKeys.clear();
+      heldMidi.clear();
+      closeAccess();
+    });
+    scope.listeners.add(refresh);
+    describe(typeof global.navigator.requestMIDIAccess === "function" ? "键盘和 MIDI 默认关闭。" : "此浏览器没有 Web MIDI；可用屏幕卷帘或电脑键盘。");
+  }
+
   // frontend/src/interactions/piano.ts
   function installPiano(scope) {
     const { global, state, synth } = scope;
@@ -2704,6 +3109,7 @@
     function setupPianoRollEvents() {
       const canvas = byId("piano-roll-canvas");
       if (!canvas) return;
+      installLiveNoteInput(scope, canvas);
       function hitTest(ev) {
         const m = getRollMetrics();
         const rect = canvas.getBoundingClientRect();
