@@ -7,6 +7,11 @@ from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from threading import Lock
 
 import numpy as np
 from scipy import signal
@@ -21,16 +26,111 @@ _PCM_TILE_FRAMES = 65536
 _BUS_TILE_FRAMES = 16384
 
 
+# Linux uses only the trusted system compiler and this installed package's C source.
+# Its private, one-use build dir is removed after loading; no loadable files are
+# put in a shared cache or the source tree. Memoization is process-local.
+_LINUX_BUILD_LOCK = Lock()
+
+
+def _linux_avx2() -> bool:
+    if os.uname().machine not in {"x86_64", "amd64"}:
+        return False
+    saw_flags = False
+    with open("/proc/cpuinfo", encoding="ascii", errors="ignore") as info:
+        for line in info:
+            name, _, items = line.partition(":")
+            if name.strip() != "flags":
+                continue
+            if not {"avx", "avx2"}.issubset(items.split()):
+                return False
+            saw_flags = True
+    return saw_flags
+
+
+def _safe_system_dir(path: Path, *, sticky: bool = False) -> bool:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+        return False
+    if sticky:
+        return bool(info.st_mode & stat.S_ISVTX)
+    return not bool(info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+@lru_cache(maxsize=1)
+def _linux_library():
+    compiler_dir, system_tmp = Path("/usr/bin"), Path("/tmp")
+    try:
+        if not (_linux_avx2() and _safe_system_dir(compiler_dir)
+                and _safe_system_dir(system_tmp, sticky=True)):
+            return None
+        compiler = (compiler_dir / "cc").resolve(strict=True)
+        if compiler.parent != compiler_dir:
+            return None
+        tool = compiler.lstat()
+        if (not stat.S_ISREG(tool.st_mode) or tool.st_uid != 0
+                or tool.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return None
+
+        source = Path(__file__).resolve().with_name("mix_kernels.c")
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb") as f:
+            original = os.fstat(f.fileno())
+            if (not stat.S_ISREG(original.st_mode) or original.st_uid not in {0, os.geteuid()}
+                    or not 0 < original.st_size <= 128 * 1024):
+                return None
+            body = f.read(original.st_size + 1)
+            after = os.fstat(f.fileno())
+            if (len(body) != original.st_size
+                    or (original.st_mtime_ns, original.st_ctime_ns)
+                       != (after.st_mtime_ns, after.st_ctime_ns)):
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="musewish-dsp-", dir=system_tmp) as name:
+            tmp = Path(name)
+            info = tmp.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                return None
+            local_source, library = tmp / "mix_kernels.c", tmp / "mix_kernels.so"
+            with local_source.open("xb") as f:
+                f.write(body)
+            subprocess.run(
+                [str(compiler), "-O2", "-shared", "-fPIC", "-mavx2", "-mno-fma",
+                 "-fno-fast-math", "-ffp-contract=off", "-fvisibility=hidden",
+                 '-D__declspec(x)=__attribute__((visibility("default")))',
+                 "-Wl,-z,noexecstack,-z,relro,-z,now", str(local_source), "-o", str(library)],
+                cwd=tmp, env={"PATH": "/usr/bin", "LC_ALL": "C", "TMPDIR": name},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=20, check=True, shell=False, close_fds=True,
+            )
+            output = library.lstat()
+            if not stat.S_ISREG(output.st_mode) or output.st_uid != os.geteuid():
+                return None
+            library.chmod(0o500)
+            return ct.CDLL(str(library), mode=ct.RTLD_LOCAL)
+    except (AttributeError, OSError, subprocess.SubprocessError):
+        return None
+
+
 @lru_cache(maxsize=1)
 def _library():
-    if os.name != "nt" or ct.sizeof(ct.c_void_p) != 8 or os.environ.get("MUSEWISH_PORTABLE_DSP") == "1":
+    if ct.sizeof(ct.c_void_p) != 8 or os.environ.get("MUSEWISH_PORTABLE_DSP") == "1":
         return None
     try:
-        if not ct.windll.kernel32.IsProcessorFeaturePresent(40):  # PF_AVX2_INSTRUCTIONS_AVAILABLE
+        if os.name == "nt":
+            if not ct.windll.kernel32.IsProcessorFeaturePresent(40):  # PF_AVX2_INSTRUCTIONS_AVAILABLE
+                return None
+            src = Path(__file__).with_name("mix_kernels.c")
+            digest = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+            lib = ct.CDLL(str(src.with_name(f"_mix_avx2_{digest}.dll").resolve()))
+        elif sys.platform == "linux" and os.environ.get("MUSEWISH_NATIVE_DSP") == "1":
+            # functools caches results, but concurrent initial misses can both run
+            # the wrapped function. Serialize only optional Linux build selection.
+            with _LINUX_BUILD_LOCK:
+                lib = _linux_library()
+            if lib is None:
+                return None
+        else:
             return None
-        src = Path(__file__).with_name("mix_kernels.c")
-        digest = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
-        lib = ct.CDLL(str(src.with_name(f"_mix_avx2_{digest}.dll").resolve()))
         ptr, n = ct.c_void_p, ct.c_int
         lib.mix_width.argtypes = [ptr,n,ct.c_double,ct.c_double,ptr,n]
         lib.mix_width.restype = None
@@ -72,9 +172,13 @@ def pcm16(samples, stem_gain=None):
     lib = _library()
     if lib and _stereo(samples):
         pcm = np.empty(samples.shape, dtype="<i2")
-        if not lib.mix_pcm(samples.ctypes.data, pcm.ctypes.data, samples.size, gains):
+        if lib.mix_pcm(samples.ctypes.data, pcm.ctypes.data, samples.size, gains):
+            return pcm
+        if os.name == "nt":
             raise ValueError("Non-finite output samples")
-        return pcm
+        # Linux previously used the portable code, which clips a wet stem in
+        # float64 before conversion. Recheck rejected input there, never read
+        # the partially written native output.
     if _real_stereo(samples) and len(samples) > _PCM_TILE_FRAMES:
         frames = _PCM_TILE_FRAMES
         pcm = np.empty(samples.shape, dtype="<i2")
