@@ -119,6 +119,14 @@ interface StudioElementTags {
   "performance-editor": "dialog";
   "persona-select": "select";
   "piano-roll-canvas": "canvas";
+  "note-input-keys": "button";
+  "note-input-midi": "button";
+  "note-input-port": "select";
+  "note-input-start": "button";
+  "note-input-stop": "button";
+  "note-input-keep": "button";
+  "note-input-discard": "button";
+  "note-input-status": "output";
   "plus-effort-hint": "span";
   "plus-export-output": "textarea";
   "plus-import-input": "textarea";
