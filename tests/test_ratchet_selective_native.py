@@ -8,7 +8,7 @@ import unittest
 
 
 _PROBE = r"""
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import io
 from pathlib import Path
 import runpy
@@ -28,7 +28,7 @@ if (not isinstance(native, mix_math._LinuxBus) or mix_math._windows_library() is
         or studio_fx._library() is not None):
     raise RuntimeError("Unexpected native selection outside the Linux ordered bus")
 
-native_calls, accepted = 0, []
+native_calls, accepted, witnessed = 0, [], []
 lock = Lock()
 real_sum, real_hot = native.mix_bus, remix.DryCache.hot_master
 
@@ -47,12 +47,36 @@ def observe_hot(self, *args, **kwargs):
     return result
 
 benchmark = runpy.run_path(str(repo / "scripts" / "benchmark_remix.py"))["benchmark"]
+
+real_loopback = benchmark.__globals__["loopback"]
+
+@contextmanager
+def observe_loopback(app):
+    with real_loopback(app) as send:
+        def request(method, target, body):
+            before = None
+            if method == "POST" and target.endswith("/render"):
+                with lock:
+                    before = native_calls, len(accepted)
+            response, elapsed = send(method, target, body)
+            if before is not None and response["render_result"]["remixed"]:
+                with lock:
+                    calls, starts_at = before
+                    witnessed.append(native_calls > calls and any(
+                        count > calls for count in accepted[starts_at:]))
+            return response, elapsed
+        request.base_url = send.base_url
+        yield request
 # No replacement render path: use the real HTTP fader edit and committed render,
 # including its independently forced portable master/stem WAV and QA recheck.
-with redirect_stdout(io.StringIO()), patch.object(native, "mix_bus", new=observe_sum), \
-        patch.object(remix.DryCache, "hot_master", new=observe_hot):
+with (
+    redirect_stdout(io.StringIO()),
+    patch.object(native, "mix_bus", new=observe_sum),
+    patch.object(remix.DryCache, "hot_master", new=observe_hot),
+    patch.dict(benchmark.__globals__, {"loopback": observe_loopback}),
+):
     evidence = benchmark(scratch / "data" / "projects", 1)
-if not (evidence["runtime"]["native_dsp"] and evidence["hot_runs"] == 1 and any(accepted)):
+if not (evidence["runtime"]["native_dsp"] and evidence["hot_runs"] == 1 and witnessed == [True]):
     raise RuntimeError("No accepted hot remix called the real Linux ordered C sum")
 print("MUSEWISH_SELECTIVE_NATIVE_PROOF ordered-C-sum=used accepted-hot-render=yes portable-WAV-QA=exact")
 """
