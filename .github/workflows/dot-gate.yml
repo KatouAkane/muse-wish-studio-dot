@@ -87,3 +87,24 @@ jobs:
           fi
           [[ $(git rev-parse --verify "$g3^{commit}" 2>/dev/null) == "$g3" ]]
           python3 -I -B scripts/benchmark_performance_edit.py --paired --runs 24
+
+  g6-phase-d-profile:
+    name: G6 Phase-D profiler (diagnostic only)
+    if: >-
+      github.repository == 'KatouAkane/muse-wish-studio-dot' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dot/g6-phase-d-profile'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 8
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: python3 -m pip install --upgrade pip fastapi uvicorn python-multipart numpy scipy soundfile pypinyin httpx
+      - run: python3 -I -B scripts/profile_performance_edit.py
