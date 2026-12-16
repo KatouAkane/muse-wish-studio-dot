@@ -194,4 +194,45 @@ function selector(job) {
   fulfill(pending[6], new Response(null, {status: 404}));
   await settle();
   assert.equal(pending.length, 7);        // The bounded old queue is discarded on stopping, not drained later.
+
+  // G9: ordinary misses and non-audio replies must relinquish their unread bodies.
+  const first = pending.length, discarded = [];
+  let finish;
+  const slowClose = new Promise(resolve => { finish = resolve; });
+  const request = key => assert.equal(synth.sampleNote(synth.buses.arp, "local_fixture", key, 88, 1.5, .2), false);
+  synth.play(bp);
+  for (let batch = 0; batch < 6; batch++) {
+    const key = 48 + batch * 9;
+    for (let n = 0; n < 9; n++) request(key + n);
+    await settle();
+    for (let n = 0; n < 8; n += 2) {
+      const offset = batch * 8 + n;
+      assert.equal(pending.length, first + offset + 2); // Two slots, even during slow cleanup.
+      for (const id of [offset, offset + 1]) {
+        const job = pending[first + id];
+        assert.equal(job.key, key + id % 8);
+        const body = new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode("No local sample")); },
+          cancel() {
+            discarded.push(id);
+            if (id === 0) return slowClose;
+          },
+        });
+        fulfill(job, new Response(body, {status: id % 2 ? 200 : 404,
+          headers: {"X-MuseWish-Period": "1", "Content-Type": "text/plain"}}));
+      }
+      await settle();
+      assert.equal(discarded.length, offset + 2);
+    }
+    assert.equal(pending.length, first + (batch + 1) * 8); // Never queue the ninth selection.
+  }
+  finish();
+  request(108);
+  await settle();
+  assert.equal(pending.length, first + 48); // Cleanup does not refund attempts within a play.
+  assert.equal(new Set(discarded).size, 48);
+  assert.equal(decoded.length, 2);
+  assert.equal(userVoices.length, 3);
+  synth.stop();
+  console.log("G9 SFZ: 48 unread replies cancelled, 2 slots, queue 8, 48 attempts, no late audio");
 })().catch(error => { console.error(error); process.exitCode = 1; });

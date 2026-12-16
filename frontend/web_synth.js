@@ -175,10 +175,11 @@
     async load(state, job, cancel) {
       const timer = global.setTimeout(() => cancel.abort(), 3000);
       const {instrument, key, velocity, rr, phase, address, query} = job;
+      let response;
       try {
         const url = "/api/samples/user-region?instrument=" + encodeURIComponent(instrument) +
           "&key=" + key + "&velocity=" + velocity + "&rr=" + rr;
-        const response = await global.fetch(url, {
+        response = await global.fetch(url, {
           cache: "no-store", mode: "same-origin", credentials: "same-origin", redirect: "error",
           headers: {"X-MuseWish-User-Sample": "1"}, signal: cancel.signal,
         });
@@ -246,6 +247,12 @@
         // No late-start or error overlay. The synchronous renderer already fell back.
       } finally {
         global.clearTimeout(timer);
+        // readUserWav owns its reader. Discard only unread replies, without holding a queue slot.
+        try {
+          if (response?.body && !response.bodyUsed && !response.body.locked) {
+            void response.body.cancel().catch(() => {});
+          }
+        } catch {}
         this.active.delete(cancel);
         query.pending.delete(phase);
         this.pump(this.state);
