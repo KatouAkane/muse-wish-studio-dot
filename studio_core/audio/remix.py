@@ -355,12 +355,23 @@ def _use_chord_prefix(key, source, build) -> _ChordPrefix:
             return _chord_prefix[1]
     made = build()
     with _fx_lock:
+        if _chord_prefix is not None and _chord_prefix[0] == key:
+            return _chord_prefix[1]
         room = _chord_headroom_locked()
+
+        def fits(value):
+            return (value is not None and value is not source and value.nbytes <= room
+                    and value.dtype == np.float64 and value.shape == source.shape
+                    and (value.flags.c_contiguous or value.flags.f_contiguous))
+
+        if not (fits(made.channel) or fits(made.band)):
+            return made
+        # Drop the previous optional owner before allocating replacement copies.
+        _chord_prefix = None
+
         def retain(value):
             nonlocal room
-            if (value is None or value is source or value.nbytes > room
-                    or value.dtype != np.float64 or value.shape != source.shape
-                    or not (value.flags.c_contiguous or value.flags.f_contiguous)):
+            if not fits(value):
                 return None
             private = value.copy(order="K")
             private.flags.writeable = False
