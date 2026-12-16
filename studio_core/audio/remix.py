@@ -8,6 +8,7 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 import io
 import json
+import math
 import re
 from pathlib import Path
 from threading import Lock
@@ -16,18 +17,21 @@ import numpy as np
 import soundfile as sf
 
 from ..dry_ownership import (
-    DryOwnershipVersionError, active_owner_version, open_leaves, read_active_index,
+    DryLeaf, DryOwnershipVersionError, active_owner_version, open_leaves, read_active_index,
     read_owned_take, require_legacy_index,
 )
 from ..job_progress import report
 from ..safe_fs import directory_session, open_session_file, sha256_bytes as _hash, write_session_file, read_for_digest
-from .mix_math import sum_channels
+from ._dry_owner_edit import _ChordProjectIdentity
+from .mix_math import _library, sum_channels
+from .studio_fx import _ChordPrefix, _ChordPrefixLookup
 
 _source = ContextVar("remix_source", default=None)
 _ownership = ContextVar("remix_dry_ownership", default=None)
 _fx = OrderedDict()
 _fx_lock = Lock()
 _MAX_FX_BYTES = 448 * 1024 * 1024
+_MAX_CHORD_PREFIX_BYTES = 80 * 1024 * 1024
 _files = ThreadPoolExecutor(max_workers=10, thread_name_prefix="mix-file")
 _MIX = {"gain_db", "pan", "solo", "mute", "eq_low_db", "eq_mid_db",
         "eq_high_db", "reverb_send", "sidechain_duck", "comp_amount",
@@ -303,16 +307,82 @@ def _verify_inputs(root, cred, specs, frames, missing=(), owner_run=None):
                     dry_checks[0].result(), edits, meta["kicks"])
 
 
+@dataclass(frozen=True, slots=True)
+class _OwnedChordInput:
+    project: _ChordProjectIdentity
+    leaf: DryLeaf
+    rate: int
+    frames: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ChordPrefixKey:
+    source: _OwnedChordInput
+    eq_comp_pocket: tuple[str, str, str, str, str]
+    math_mode: str = "portable-scipy-v1"
+
+
+_chord_prefix: tuple[_ChordPrefixKey, _ChordPrefix] | None = None
+
+
+def _chord_headroom_locked() -> int:
+    # Existing digest aliases reuse the exact same retained ndarray.
+    # Keep the original key-based LRU unchanged; charge physical bytes here.
+    resident = {id(value): value.nbytes for value in _fx.values()}
+    return min(_MAX_CHORD_PREFIX_BYTES, _MAX_FX_BYTES - sum(resident.values()))
+
+
+def _prune_fx_locked():
+    global _chord_prefix
+    while sum(x.nbytes for x in _fx.values()) > _MAX_FX_BYTES:
+        _fx.popitem(last=False)
+    if _chord_prefix is not None:
+        key, saved = _chord_prefix
+        room = _chord_headroom_locked()
+        if saved.nbytes > room:
+            # Keep preprocessed samples if they alone fit; rebuild the full
+            # zero-state SOS normally. Never displace an ordinary FX entry.
+            if saved.channel is not None and saved.channel.nbytes <= room:
+                _chord_prefix = (key, _ChordPrefix(saved.channel, None))
+            else:
+                _chord_prefix = None
+
+
+def _use_chord_prefix(key, source, build) -> _ChordPrefix:
+    global _chord_prefix
+    with _fx_lock:
+        if _chord_prefix is not None and _chord_prefix[0] == key:
+            return _chord_prefix[1]
+    made = build()
+    with _fx_lock:
+        room = _chord_headroom_locked()
+        def retain(value):
+            nonlocal room
+            if (value is None or value is source or value.nbytes > room
+                    or value.dtype != np.float64 or value.shape != source.shape
+                    or not (value.flags.c_contiguous or value.flags.f_contiguous)):
+                return None
+            private = value.copy(order="K")
+            private.flags.writeable = False
+            room -= private.nbytes
+            return private
+        ch = retain(made.channel)
+        band = retain(made.band)
+        if ch is not None or band is not None:
+            _chord_prefix = (key, _ChordPrefix(ch, band))
+    return made
+
+
 def _remember(key, retained):
     with _fx_lock:
         _fx[key] = retained
-        while sum(x.nbytes for x in _fx.values()) > _MAX_FX_BYTES:
-            _fx.popitem(last=False)
+        _prune_fx_locked()
 
 
 class DryCache:
     def __init__(self, directory, bp, rate, swing, tts):
         self.replacement = None
+        self._owned_chord: _OwnedChordInput | None = None
         self.dir = directory
         self.bp = bp
         self.rate = rate
@@ -332,6 +402,7 @@ class DryCache:
         self.key = _hash(_encode(["dry-v3", matrix, rate, swing, tts]))
 
     def restore(self, names, frames):
+        self._owned_chord = None
         if self.replacement:
             return self.replacement
         if not self.key or self.rejected:
@@ -424,6 +495,11 @@ class DryCache:
             vocal.flags.writeable = False
             if edit:
                 expected = owner_run.write_edit(self.dir, index, meta, edit["track"], clip, clip_digest, vocal)
+                project = getattr(owner_run, "_chord_cache_project", None)
+                leaf = index.tracks.get("chords")
+                if edit["track"] == "vocal" and project is not None and leaf is not None:
+                    # All original read_owned digests and exact format checks passed above.
+                    self._owned_chord = _OwnedChordInput(project, leaf, self.rate, frames)
             else:
                 owner_run.accept_alias(credential, index.generation, vocal)
             self.dry_generation = owner_run.owner
@@ -441,8 +517,7 @@ class DryCache:
                         t.name == key[1] and t.role in ("chords","arp","rhythm") for t in self.bp.tracks_mix):
                         continue
                     _fx[(expected,*key[1:])] = samples
-                while sum(x.nbytes for x in _fx.values()) > _MAX_FX_BYTES:
-                    _fx.popitem(last=False)
+                _prune_fx_locked()
         if owner_run is None:
             write_session_file(self.dir, "dry/index.json", lambda f: f.write(data))
         self.digest, self.hit = expected, True
@@ -504,6 +579,25 @@ class DryCache:
         data = _encode(dict(key=self.key, kicks=kicks, files=files))
         self.digest = _hash(data)
         write_session_file(self.dir, "dry/index.json", lambda f: f.write(data))
+
+    def _chord_prefix_for(self, raw, spec, pocket) -> _ChordPrefixLookup | None:
+        source = self._owned_chord
+        if (source is None or spec.name != "chords" or spec.role != "chords"
+                or self.bp.game_loop_mode or self.bp.vocal_gender == "instrumental"
+                or not spec.vocal_pocket_duck or pocket is None
+                or type(raw) is not np.ndarray or raw.shape != (source.frames, 2)
+                or raw.dtype != np.float64 or not raw.flags.c_contiguous
+                or raw.nbytes == 0 or raw.nbytes > _MAX_CHORD_PREFIX_BYTES
+                or pocket.shape != (source.frames,) or pocket.dtype != np.float64
+                or self.rate != source.rate or _library() is not None):
+            return None
+        settings = (spec.eq_low_db, spec.eq_mid_db, spec.eq_high_db,
+                    spec.comp_amount, spec.vocal_pocket_duck)
+        if not all(math.isfinite(value) for value in settings):
+            return None
+        low, mid, high, comp, depth = (float(value).hex() for value in settings)
+        key = _ChordPrefixKey(source, (low, mid, high, comp, depth))
+        return lambda build: _use_chord_prefix(key, raw, build)
 
     def channel(self, spec, render):
         """Retain pre-fader DSP only for verified dry data with identical effect settings."""
