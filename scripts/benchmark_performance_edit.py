@@ -26,7 +26,7 @@ from threading import Thread
 from time import monotonic
 
 REPO = "KatouAkane/muse-wish-studio-dot"
-BRANCH = "refs/heads/dot/g6-muse-m1"
+BRANCH = "refs/heads/dot/g6-r2-cache-cast"
 G3 = "70f01c1a884e394350507ec8b4e9b57b7815ef1e"
 SOURCE = Path(__file__).resolve().parents[1]
 THIS = "scripts/benchmark_performance_edit.py"
