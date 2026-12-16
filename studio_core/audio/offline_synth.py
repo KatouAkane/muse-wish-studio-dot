@@ -1210,6 +1210,36 @@ def hybrid(bank, inst, pitch, velocity, n, sr, fallback):
     return left,right
 
 
+_BAKED_BUS_TILE_FRAMES = 16384
+
+
+def _sum_post_fader_bus(ambience, processed_full, specs):
+    """Exact ordered sum of already scaled tracks using cache-sized frame tiles."""
+    any_solo = any(spec.solo for spec in specs.values())
+    active = [channel for name, channel in processed_full.items()
+              if (specs[name].solo if any_solo else not specs[name].mute)]
+    eligible = (len(active) >= 2 and len(ambience) > _BAKED_BUS_TILE_FRAMES
+                and all(type(x) is np.ndarray and x.dtype == np.float64
+                        and x.ndim == 2 and x.shape == ambience.shape and x.shape[1] == 2
+                        and x.flags.c_contiguous for x in (ambience, *active))
+                and all(mode in ("ignore", "warn") for mode in np.geterr().values()))
+    if not eligible:
+        out = ambience.copy()
+        for channel in active:
+            out += channel
+        return out
+
+    out = np.empty_like(ambience)
+    for start in range(0, len(ambience), _BAKED_BUS_TILE_FRAMES):
+        stop = start + _BAKED_BUS_TILE_FRAMES
+        dest = out[start:stop]
+        np.copyto(dest, ambience[start:stop])
+        for channel in active:
+            # No gains, reassociation or reductions: each sample sees the old track order.
+            np.add(dest, channel[start:stop], out=dest)
+    return out
+
+
 def render_blueprint_stems_and_master(
     blueprint: WishBlueprint,
     sample_rate: int = DEFAULT_SAMPLE_RATE,
@@ -1565,8 +1595,6 @@ def render_blueprint_stems_and_master(
             for pending in jobs:
                 pending.cancel()
 
-    # Sum active tracks according to Solo / Mute matrix
-    any_solo = any(spec.solo for spec in spec_map.values())
     def ambience_bed():
         return _synthesize_ambience_bed(render_samples, sr, blueprint.ambience_texture,
                                         loop_lock_samples=loop_samples if is_game_loop else None)
@@ -1574,12 +1602,7 @@ def render_blueprint_stems_and_master(
     ambience = cache.ambience(ambience_bed) if cache else ambience_bed()
 
     report(.74, "总线与真峰值限制")
-    master_raw = ambience.copy()
-    for name, ch_buf in processed_full.items():
-        spec = spec_map[name]
-        is_audible = spec.solo if any_solo else (not spec.mute)
-        if is_audible:
-            master_raw += ch_buf
+    master_raw = _sum_post_fader_bus(ambience, processed_full, spec_map)
 
     from .automation import master_bus
     master_raw = master_bus(master_raw,sr,blueprint)
