@@ -1541,8 +1541,12 @@ def render_blueprint_stems_and_master(
         def process():
             if max(float(raw_buf.max()), -float(raw_buf.min())) < 1e-9:
                 return raw_buf
-            ch = process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint)
-            return ch
+            if cache is not None and name == "chords":
+                prefix = cache._chord_prefix_for(raw_buf, spec, pocket)
+                if prefix is not None:
+                    return process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint,
+                                         chord_prefix=prefix)
+            return process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint)
 
         ch = cache.channel(spec, process) if cache else process()
         from .mix_math import automate_fader
