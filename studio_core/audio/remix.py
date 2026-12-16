@@ -9,6 +9,7 @@ from contextvars import ContextVar
 import io
 import json
 import re
+import sys
 from pathlib import Path
 from threading import Lock
 
@@ -386,7 +387,8 @@ class DryCache:
             return expected
 
         report(.52, "混合声道与限制真峰值")
-        with file_batch(10) as submit:
+        # Limit concurrent durable stem writes on Linux; keep the master on the caller.
+        with file_batch(3 if sys.platform == "linux" else 10) as submit:
             writes = {n: submit(publish_stem, n) for n in plan.specs}
             raw = plan.master.result()[0]
             write_session_file(self.dir, "master.wav", lambda f: f.write(raw))
@@ -432,4 +434,3 @@ class DryCache:
             retained.flags.writeable = False
             _remember(key,retained)
         return samples
-
