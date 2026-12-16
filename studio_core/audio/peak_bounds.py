@@ -9,6 +9,8 @@ from typing import Callable
 import numpy as np
 
 _TILE = 16384
+_REFINE = 4096
+_REFINE_MIN_TILES = 16
 _CONTEXT = 10
 _DC, _SLOPE, _L1 = 1.001, 1.121, 2.242
 # Absolute headroom for this bounded domain (float64 |x| <= 1 and <=21 taps):
@@ -64,34 +66,66 @@ def bounded_peak(stereo: np.ndarray, fir: np.ndarray,
         return None
 
     differences = np.empty((_TILE + 2 * _CONTEXT - 1, 2), dtype=np.float64)
-    needed = []
+    def can_skip(start: int, stop: int, mag: float) -> bool:
+        if mag * _L1 + _MARGIN <= best:
+            return True
+        if mag * _DC + _MARGIN >= best:
+            return False
+        block = stereo[start:stop]
+        d = np.subtract(block[1:], block[:-1], out=differences[:stop-start-1])
+        slope = max(float(d.max()), -float(d.min()))
+        if start == 0:
+            slope = max(slope, abs(float(block[0,0])), abs(float(block[0,1])))
+        if stop == n:
+            slope = max(slope, abs(float(block[-1,0])), abs(float(block[-1,1])))
+        return mag * _DC + slope * _SLOPE + _MARGIN <= best
+
+    coarse: list[tuple[int, int]] = []
     for pos, start, stop, mag in tiles:
-        if pos == seed or mag * _L1 + _MARGIN <= best:
+        if pos == seed or can_skip(start, stop, mag):
             continue
-        if mag * _DC + _MARGIN < best:
-            block = stereo[start:stop]
-            d = np.subtract(block[1:], block[:-1], out=differences[:stop-start-1])
-            slope = max(float(d.max()), -float(d.min()))
-            if start == 0:
-                slope = max(slope, abs(float(block[0,0])), abs(float(block[0,1])))
-            if stop == n:
-                slope = max(slope, abs(float(block[-1,0])), abs(float(block[-1,1])))
-            if mag * _DC + slope * _SLOPE + _MARGIN <= best:
-                continue
-        needed.append(pos)
-        if len(needed) + 1 > 3 * len(tiles) // 5:
-            # Loud/dense files get the original large FIR tiles rather than
-            # paying for many small SciPy invocations with little to prune.
+        coarse.append((pos, min(_TILE, n - pos)))
+        if len(coarse) + 1 > 3 * len(tiles) // 5:
+            # Don't change the accepted dense/out-of-domain fallback.
             return None
-
-    def scan(group: list[int]) -> float:
-        return max(exact_tile(pos, _TILE) for pos in group)
-
-    if not needed:
+    if not coarse:
         return best
-    if len(needed) <= 4:
-        return max(best, scan(needed))
-    group_size = max(2, min(8, (len(needed) + 3) // 4))
-    groups = [needed[i:i+group_size] for i in range(0, len(needed), group_size)]
+
+    spans = coarse
+    if len(coarse) >= _REFINE_MIN_TILES:
+        # Most of a coarse tile can be quiet despite a short attack around
+        # its maximum. Apply the very same proof to disjoint output spans;
+        # each bound independently sees the full 10-frame halo on both sides.
+        refined: list[tuple[int, int]] = []
+        for pos, length in coarse:
+            stop_pos = pos + length
+            for left in range(pos, stop_pos, _REFINE):
+                right = min(left + _REFINE, stop_pos)
+                start, stop = max(0, left - _CONTEXT), min(n, right + _CONTEXT)
+                block = stereo[start:stop]  # finite and in-domain from the coarse pass
+                mag = max(float(block.max()), -float(block.min()))
+                if can_skip(start, stop, mag):
+                    continue
+                if refined and refined[-1][0] >= pos and refined[-1][0] + refined[-1][1] == left:
+                    previous_left, previous_count = refined[-1]
+                    refined[-1] = (previous_left, previous_count + right - left)
+                else:
+                    refined.append((left, right - left))
+        # In addition to an estimated per-call cost, require at least 25%
+        # fewer evaluated frames. If indecisive, use the original schedule.
+        old_frames = sum(length for _, length in coarse)
+        new_frames = sum(length for _, length in refined)
+        if 4 * (new_frames + 256 * max(0, len(refined) - len(coarse))) <= 3 * old_frames:
+            spans = refined
+    if not spans:
+        return best
+
+    def scan(group: list[tuple[int, int]]) -> float:
+        return max(exact_tile(pos, length) for pos, length in group)
+
+    if len(spans) <= 4:
+        return max(best, scan(spans))
+    group_size = max(2, min(8, (len(spans) + 3) // 4))
+    groups = [spans[i:i+group_size] for i in range(0, len(spans), group_size)]
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="peak") as pool:
         return max(best, *pool.map(scan, groups))
