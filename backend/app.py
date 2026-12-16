@@ -401,6 +401,7 @@ def _render_and_attach(
                 generation_id=gen_id,
                 active_variant=active_variant,
                 provenance=credential if remixed else render_res,
+                stream_canonical_wavs=fast,
             )
             audio_cred["generation_dir"] = gen_rel_dir
             audio_cred["source_revision"] = base_rev
