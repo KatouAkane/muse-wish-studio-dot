@@ -26,7 +26,7 @@ from threading import Thread
 from time import monotonic
 
 REPO = "KatouAkane/muse-wish-studio-dot"
-BRANCH = "refs/heads/dot/g6-muse-m1"
+BRANCH = "refs/heads/dot/g6-r3-chord-prefix"
 G3 = "70f01c1a884e394350507ec8b4e9b57b7815ef1e"
 SOURCE = Path(__file__).resolve().parents[1]
 THIS = "scripts/benchmark_performance_edit.py"
@@ -282,6 +282,11 @@ def compare_pair(control, candidate):
             "paired fixture, input or sequence changed")
     for key in ("wet_wav", "wet_pcm", "five_gates", "gates_passed"):
         require(control[key] == candidate[key], "user hard paired " + key + " mismatch")
+    codes = control.get("failed_gate_codes")
+    require(isinstance(codes, list) and len(codes) <= 5
+            and all(isinstance(code, str) and code in ("G1", "G2", "G3", "G4", "G5") for code in codes)
+            and codes == sorted(set(codes)) and control["gates_passed"] is (not codes)
+            and codes == candidate.get("failed_gate_codes"), "paired fixed gate codes disagree")
     require(control["dry_pcm"] == candidate["dry_pcm"], "affected internal dry PCM mismatch")
     if control["dry_raw"] == candidate["dry_raw"]:
         return "raw_exact"
@@ -299,6 +304,7 @@ def pair_mode(driver, work, mode, deadline):
         require(cold_a["dry_owner_schema"] is None and cold_b["dry_owner_schema"] is None,
                 "cold baseline must remain a flat legacy generation")
         raw = [compare_pair(cold_a, cold_b)]
+        gate_ordinals = [(-1, cold_a["failed_gate_codes"])]
         ca, cb = [], []
         control_dry, candidate_dry = [cold_a["physical_dry_tree_sha256"]], [cold_b["physical_dry_tree_sha256"]]
         all_gates_passed = cold_a["gates_passed"]
@@ -313,6 +319,7 @@ def pair_mode(driver, work, mode, deadline):
                     and d["dry_borrowed_tracks"] == 8,
                     "control was not flat or active candidate did not borrow eight verified tracks")
             raw.append(compare_pair(c, d))
+            gate_ordinals.append((n, c["failed_gate_codes"]))
             control_dry.append(c["physical_dry_tree_sha256"])
             candidate_dry.append(d["physical_dry_tree_sha256"])
             all_gates_passed &= c["gates_passed"]
@@ -335,6 +342,10 @@ def pair_mode(driver, work, mode, deadline):
     relative_ok = gain_ge_five(ac, bc)
     return {"mode": mode, "control": ac, "candidate": bc, "runtime": cold_a["runtime"],
             "all_five_gates_passed_cold_primer_and_measured": all_gates_passed,
+            "matched_gate_nonpass": [
+                {"phase": "cold" if n == -1 else ("primer" if n == 0 else "timed"),
+                 "ordinal": None if n == -1 else n, "failed_gate_codes": codes}
+                for n, codes in gate_ordinals if codes],
             "user_hard_committed_audio": {"samples_per_arm": 24, "wet_pcm16_wav_files": 10,
                 "raw_wav_byte_identity": True, "decoded_pcm16_byte_identity": True, "five_gate_values_identity": True,
                 "sha256": stable(wet_chain)},
