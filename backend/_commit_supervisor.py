@@ -9,8 +9,18 @@ import sys
 from pathlib import Path
 
 
-WORKSPACE = Path(__file__).resolve().parent.parent
+_SUPERVISOR = Path(__file__).resolve()
+WORKSPACE = _SUPERVISOR.parent.parent
 COMMIT_SECONDS = 30
+
+
+def _posix_watchdog_command() -> list[str]:
+    flags = [sys.executable, "-B", "-S"]
+    if os.name == "posix" and sys.version_info >= (3, 11):
+        # The watchdog is stdlib-only; only the worker needs backend and its store.
+        # A fixed source path with -P avoids adding the script directory to sys.path.
+        return [*flags, "-P", str(_SUPERVISOR)]
+    return [*flags, "-m", "backend._commit_supervisor"]
 
 
 def run_commit(request: dict) -> dict:
@@ -21,7 +31,7 @@ def run_commit(request: dict) -> dict:
         return json.loads(transact_windows(serialized, command, WORKSPACE, COMMIT_SECONDS))
     # The transaction protocol and both worker processes use only the standard library.
     result = subprocess.run(
-        [sys.executable, "-B", "-S", "-m", "backend._commit_supervisor"],
+        _posix_watchdog_command(),
         input=serialized, capture_output=True, cwd=WORKSPACE, close_fds=True,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
