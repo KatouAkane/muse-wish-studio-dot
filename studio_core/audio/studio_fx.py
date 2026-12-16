@@ -1,7 +1,7 @@
 """Linked stereo detection and gain control."""
 import numpy as np
 from scipy import signal
-from .mix_math import _library, _real_stereo, _stereo, stereo_filter
+from .mix_math import _real_stereo, _stereo, _windows_library as _library, stereo_filter
 
 
 def _rms_blocks(audio, sr, release):
