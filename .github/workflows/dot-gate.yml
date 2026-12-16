@@ -37,15 +37,14 @@ jobs:
       - name: Materialize fixed G1 control for the authorized G6 ref
         if: >-
           github.repository == 'KatouAkane/muse-wish-studio-dot' &&
-          (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/dot/g6-muse-m1') ||
-          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-          github.head_ref == 'dot/g6-muse-m1' && github.base_ref == 'main'))
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          github.ref == 'refs/heads/dot/g6-r2-wet-io'
         env:
-          G6_REF: ${{ github.head_ref || github.ref_name }}
+          G6_REF: ${{ github.ref_name }}
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          [[ "$G6_REF" == 'dot/g6-muse-m1' && $(git rev-parse --show-toplevel 2>/dev/null) == "$GITHUB_WORKSPACE" ]]
+          [[ "$G6_REF" == 'dot/g6-r2-wet-io' && $(git rev-parse --show-toplevel 2>/dev/null) == "$GITHUB_WORKSPACE" ]]
           origin=$(git remote get-url --all origin 2>/dev/null)
           case "$origin" in
             'https://github.com/KatouAkane/muse-wish-studio-dot'|'https://github.com/KatouAkane/muse-wish-studio-dot.git') ;;
@@ -64,13 +63,13 @@ jobs:
       - name: G6 paired synthetic performance edits
         if: >-
           github.repository == 'KatouAkane/muse-wish-studio-dot' &&
-          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dot/g6-muse-m1'
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dot/g6-r2-wet-io'
         env:
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
           [[ "$GITHUB_SERVER_URL" == 'https://github.com' && "$GITHUB_REPOSITORY" == 'KatouAkane/muse-wish-studio-dot' ]]
-          [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' && "$GITHUB_REF" == 'refs/heads/dot/g6-muse-m1' ]]
+          [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' && "$GITHUB_REF" == 'refs/heads/dot/g6-r2-wet-io' ]]
           [[ $(git rev-parse --show-toplevel 2>/dev/null) == "$GITHUB_WORKSPACE" ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) == "$GITHUB_SHA" ]]
           origin=$(git remote get-url --all origin 2>/dev/null)
