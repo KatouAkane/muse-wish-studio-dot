@@ -7,6 +7,11 @@ from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from threading import Lock
 
 import numpy as np
 from scipy import signal
@@ -21,10 +26,116 @@ _PCM_TILE_FRAMES = 65536
 _BUS_TILE_FRAMES = 16384
 
 
+# Linux uses only the trusted system compiler and this installed package's C source.
+# Its private, one-use build dir is removed after loading; no loadable files are
+# put in a shared cache or the source tree. Memoization is process-local.
+_LINUX_BUILD_LOCK = Lock()
+
+
+class _LinuxBus:
+    """Retain the DSO, but dispatch only its ordered stereo sum on Linux."""
+
+    __slots__ = ("_dso", "mix_bus", "workers")
+
+    def __init__(self, dso):
+        self._dso = dso
+        self.mix_bus = dso.mix_bus
+        ptr, n = ct.c_void_p, ct.c_int
+        self.mix_bus.argtypes = [ptr, ptr, n, ptr, n]
+        self.mix_bus.restype = None
+        # Independent frame tiles preserve input track order; keep the pool
+        # small while Python QA and synchronous artifact publication overlap.
+        self.workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mix-bus")
+
+
+def _linux_avx2() -> bool:
+    if os.uname().machine not in {"x86_64", "amd64"}:
+        return False
+    saw_flags = False
+    with open("/proc/cpuinfo", encoding="ascii", errors="ignore") as info:
+        for line in info:
+            name, _, items = line.partition(":")
+            if name.strip() != "flags":
+                continue
+            if not {"avx", "avx2"}.issubset(items.split()):
+                return False
+            saw_flags = True
+    return saw_flags
+
+
+def _safe_system_dir(path: Path, *, sticky: bool = False) -> bool:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+        return False
+    if sticky:
+        return bool(info.st_mode & stat.S_ISVTX)
+    return not bool(info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+@lru_cache(maxsize=1)
+def _linux_library():
+    compiler_dir, system_tmp = Path("/usr/bin"), Path("/tmp")
+    try:
+        if not (_linux_avx2() and _safe_system_dir(compiler_dir)
+                and _safe_system_dir(system_tmp, sticky=True)):
+            return None
+        compiler = (compiler_dir / "cc").resolve(strict=True)
+        if compiler.parent != compiler_dir:
+            return None
+        tool = compiler.lstat()
+        if (not stat.S_ISREG(tool.st_mode) or tool.st_uid != 0
+                or tool.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return None
+
+        source = Path(__file__).resolve().with_name("mix_kernels.c")
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb") as f:
+            original = os.fstat(f.fileno())
+            if (not stat.S_ISREG(original.st_mode) or original.st_uid not in {0, os.geteuid()}
+                    or not 0 < original.st_size <= 128 * 1024):
+                return None
+            body = f.read(original.st_size + 1)
+            after = os.fstat(f.fileno())
+            if (len(body) != original.st_size
+                    or (original.st_mtime_ns, original.st_ctime_ns)
+                       != (after.st_mtime_ns, after.st_ctime_ns)):
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="musewish-dsp-", dir=system_tmp) as name:
+            tmp = Path(name)
+            info = tmp.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                return None
+            local_source, library = tmp / "mix_kernels.c", tmp / "mix_kernels.so"
+            with local_source.open("xb") as f:
+                f.write(body)
+            subprocess.run(
+                [str(compiler), "-O2", "-shared", "-fPIC", "-mavx2", "-mno-fma",
+                 "-fno-fast-math", "-ffp-contract=off", "-fvisibility=hidden",
+                 '-D__declspec(x)=__attribute__((visibility("default")))',
+                 "-Wl,-z,noexecstack,-z,relro,-z,now", str(local_source), "-o", str(library)],
+                cwd=tmp, env={"PATH": "/usr/bin", "LC_ALL": "C", "TMPDIR": name},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=20, check=True, shell=False, close_fds=True,
+            )
+            output = library.lstat()
+            if not stat.S_ISREG(output.st_mode) or output.st_uid != os.geteuid():
+                return None
+            library.chmod(0o500)
+            return _LinuxBus(ct.CDLL(str(library), mode=ct.RTLD_LOCAL))
+    except (AttributeError, OSError, subprocess.SubprocessError):
+        return None
+
+
 @lru_cache(maxsize=1)
 def _library():
-    if os.name != "nt" or ct.sizeof(ct.c_void_p) != 8 or os.environ.get("MUSEWISH_PORTABLE_DSP") == "1":
+    if ct.sizeof(ct.c_void_p) != 8 or os.environ.get("MUSEWISH_PORTABLE_DSP") == "1":
         return None
+    if os.name != "nt":
+        if sys.platform != "linux" or os.environ.get("MUSEWISH_NATIVE_DSP") != "1":
+            return None
+        with _LINUX_BUILD_LOCK:
+            return _linux_library()
     try:
         if not ct.windll.kernel32.IsProcessorFeaturePresent(40):  # PF_AVX2_INSTRUCTIONS_AVAILABLE
             return None
@@ -59,6 +170,12 @@ def _library():
         return None
 
 
+def _windows_library():
+    # Linux opt-in is intentionally only for the ordered mix bus. All other
+    # Linux effects, automation, true peak, QA and PCM retain the portable path.
+    return _library() if os.name == "nt" else None
+
+
 def _real_stereo(a):
     return a.ndim == 2 and a.shape[1] == 2 and a.dtype == np.float64
 
@@ -69,7 +186,7 @@ def _stereo(a):
 
 def pcm16(samples, stem_gain=None):
     gains = None if stem_gain is None else (ct.c_double * 2)(*stem_gain)
-    lib = _library()
+    lib = _windows_library()
     if lib and _stereo(samples):
         pcm = np.empty(samples.shape, dtype="<i2")
         if not lib.mix_pcm(samples.ctypes.data, pcm.ctypes.data, samples.size, gains):
@@ -111,7 +228,7 @@ def _pcm16_round_in_place(data):
 
 def levels(x):
     """Finite check, sample peak, count above the clipping threshold and per-channel DC."""
-    lib = _library()
+    lib = _windows_library()
     if not x.size:
         return None
     if lib and _stereo(x):
@@ -128,7 +245,7 @@ def levels(x):
 
 
 def drive(x, gain):
-    lib = _library()
+    lib = _windows_library()
     if lib and _stereo(x) and x.flags.writeable:
         indices = np.empty(x.size, dtype=np.int32)
         count = lib.mix_drive(x.ctypes.data, x.size, gain, indices.ctypes.data)
@@ -138,7 +255,7 @@ def drive(x, gain):
 
 
 def stereo_energy(sos, x):
-    lib = _library()
+    lib = _windows_library()
     coeff = np.ascontiguousarray(sos, dtype=np.float64)
     if lib and _stereo(x) and coeff.shape == (2, 6) and np.all(coeff[:, 3] == 1):
         out = np.empty(len(x))
@@ -149,7 +266,7 @@ def stereo_energy(sos, x):
 
 
 def power_peak(x):
-    lib = _library()
+    lib = _windows_library()
     if lib and _stereo(x) and x.size:
         stats = np.empty(2)
         if lib.mix_pcm_stats(x.ctypes.data, x.size, stats.ctypes.data):
@@ -158,7 +275,7 @@ def power_peak(x):
 
 
 def stereo_filter(sos, x):
-    lib = _library()
+    lib = _windows_library()
     if not lib or not _stereo(x):
         return signal.sosfilt(sos, x, axis=0)
     coeff = np.ascontiguousarray(sos, dtype=np.float64)
@@ -192,7 +309,7 @@ def automate_fader(x, rate, bp, name, copy=True):
     if volume:
         gains *= np.interp(at,positions(volume),values(volume))[:,None]
     y = np.empty_like(x) if copy else x
-    lib = _library()
+    lib = _windows_library()
     if lib and _stereo(x) and _stereo(y) and y.flags.writeable:
         # Independent groups of knots share one endpoint but no output frames.
         # Keep absolute frame numbers to preserve fractional ramp rounding.
@@ -230,6 +347,9 @@ def automate_fader(x, rate, bp, name, copy=True):
 def sum_channels(bed, channels):
     """Accumulate unclipped pre-fader data in track order with per-side gains."""
     lib = _library()
+    if isinstance(lib, _LinuxBus) and (not isinstance(channels, (list, tuple)) or not channels):
+        # Do not consume arbitrary iterables while validating the Linux path.
+        lib = None
     if not lib or not _stereo(bed) or any(not _stereo(x) or x.shape != bed.shape for x, _, _ in channels):
         portable_stereo = (isinstance(channels, (list, tuple)) and _real_stereo(bed) and all(
             _real_stereo(x) and x.shape == bed.shape for x, _, _ in channels
@@ -267,13 +387,14 @@ def sum_channels(bed, channels):
     if len(out) < 262144:
         accumulate(0)
     else:
-        list(_vectors.map(accumulate, range(0, len(out), 262144)))
+        workers = lib.workers if isinstance(lib, _LinuxBus) else _vectors
+        list(workers.map(accumulate, range(0, len(out), 262144)))
     return out
 
 
 def vector_peak(x, fir):
     """Reduce all four FIR phases without allocating the 4x expanded signal."""
-    lib = _library()
+    lib = _windows_library()
     if not lib or not _stereo(x) or len(fir) != 81 or len(x) < 128:
         return None
     taps = np.zeros((4, 21), dtype=np.float64)
