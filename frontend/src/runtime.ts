@@ -1,6 +1,7 @@
 import type {I18N} from './localization.js';
 import type {midiToNoteName,isBlackKey,getScalePitchClasses,escapeHtml,formatDuration,toneBadgeText} from './music.js';
 import type {InteractionPorts} from './interactions/index.js';
+import type {CapturedNote,CapturePin,CaptureSaveResult} from './interactions/note-capture.js';
 import type {ApiRequest,Blueprint,Choice,ConflictSummary,HumRecorder,InstrumentCatalog,Listener,PendingSaveState,
   ProjectTransitionOutcome,SaveContext,SaveOutcome,Section,SequencerTick,StudioState,WebSynth,WireRecord} from './types.js';
 
@@ -60,6 +61,7 @@ export interface StatePorts {
   initLiveCoPilotStream():void;
   runProsodyFix(sectionId?:string|null,applyFix?:boolean,lyricsLines?:WireRecord[]|string[]|null,opts?:WireRecord):Promise<WireRecord|null>;
   syncPatternDsl(sectionId:string,direction?:string,payloadData?:WireRecord):Promise<WireRecord|null>;
+  commitCapturedNotes(pin:CapturePin, notes:ReadonlyArray<CapturedNote>):Promise<CaptureSaveResult>;
   renderAudio(opts?:WireRecord):Promise<WireRecord|null>;
   exportBundle(opts?:WireRecord):Promise<WireRecord|null>;
   uploadStyleDnaFiles(fileList:FileList|File[]):Promise<void>;
