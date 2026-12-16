@@ -8,7 +8,7 @@ export function installLiveNoteInput(scope: StudioRuntime, canvas: HTMLCanvasEle
   const start=byId('note-input-start'), stop=byId('note-input-stop'), keep=byId('note-input-keep');
   const discard=byId('note-input-discard'), status=byId('note-input-status');
   if (!keys || !connect || !device || !start || !stop || !keep || !discard || !status) return;
-  let keyboard=false, access:MIDIAccess|null=null, port:MIDIInput|null=null, granting=false, grantEpoch=0;
+  let keyboard=false, access:MIDIAccess|null=null, port:MIDIInput|null=null, granting=false, grantEpoch=0, selectionEpoch=0;
   const heldKeys=new Set<string>(), heldMidi=new Set<string>();
   let recording:{pin:CapturePin;take:PianoTake}|null=null;
   let draft:{pin:CapturePin;notes:CapturedNote[]}|null=null;
@@ -98,7 +98,7 @@ export function installLiveNoteInput(scope: StudioRuntime, canvas: HTMLCanvasEle
   }
   function detachMidi():void {
     const old=port;
-    port=null;
+    port=null;selectionEpoch++;
     if (!old) return;
     old.removeEventListener('midimessage',midiMessage);
     void old.close().catch(()=>{});
@@ -151,14 +151,15 @@ export function installLiveNoteInput(scope: StudioRuntime, canvas: HTMLCanvasEle
     if (requested===port) return;
     detachMidi();
     if (!requested || requested.state!=='connected') {if (!keyboard) stopTake(clock());updateDevices();return;}
+    const epoch=selectionEpoch;
     port=requested;
     try {
       await requested.open();
-      if (port!==requested || requested.state!=='connected') return;
+      if (epoch!==selectionEpoch || port!==requested || requested.state!=='connected') return;
       requested.addEventListener('midimessage',midiMessage);
       describe('MIDI 输入已连线。录音前请点开始。');
     } catch {
-      if (port===requested) {detachMidi();if (!keyboard) stopTake(clock());updateDevices();describe('无法打开此 MIDI 设备。');}
+      if (epoch===selectionEpoch && port===requested) {detachMidi();if (!keyboard) stopTake(clock());updateDevices();describe('无法打开此 MIDI 设备。');}
     }
   });
 
@@ -185,7 +186,8 @@ export function installLiveNoteInput(scope: StudioRuntime, canvas: HTMLCanvasEle
     const {pin,notes}=draft;
     if (!captureStillCurrent(scope,pin,true)) {refresh();return;}
     saving=true;describe('保存到原选定乐段和音轨…');
-    const outcome=await scope.commitCapturedNotes(pin,notes);
+    let outcome:Awaited<ReturnType<StudioRuntime['commitCapturedNotes']>>='unchecked';
+    try {outcome=await scope.commitCapturedNotes(pin,notes);} catch { /* Do not retry an uncertain response. */ }
     saving=false;
     if (outcome==='saved' || outcome==='sandbox' || outcome==='saved-other-view') draft=null;
     else blocked=true;
@@ -194,7 +196,7 @@ export function installLiveNoteInput(scope: StudioRuntime, canvas: HTMLCanvasEle
       'saved-other-view':'原乐段已保存；未替换当前视图。'})[outcome]);
   });
   doc.addEventListener('visibilitychange',()=>{
-    if (doc.hidden) {clearKeys(clock());clearMidi(clock());stopTake(clock());}
+    if (doc.hidden) {clearKeys(clock());clearMidi(clock());stopTake(clock(),'录入已暂停。片段仅保存在此页。');}
     else refresh();
   });
   global.addEventListener('pagehide',()=>{
