@@ -14,6 +14,9 @@ from ..dry_ownership import (
 from ..safe_fs import sha256_bytes, write_session_file
 
 
+_ChordProjectIdentity = tuple[str, tuple[int, str], tuple[int, str]]
+
+
 @dataclass(frozen=True)
 class DryEditSource:
     track: str
@@ -49,6 +52,7 @@ class DryOwnerRun:
     final: str | None = None
     owner: str | None = None
     dry_vocal: np.ndarray | None = field(default=None, repr=False)
+    _chord_cache_project: _ChordProjectIdentity | None = field(default=None, init=False, repr=False)
 
     @contextmanager
     def verified_source(self, credential, names):
@@ -61,7 +65,19 @@ class DryOwnerRun:
             elif active_owner_version(credential) != OWNER_SCHEMA:
                 raise ValueError("Dry alias needs an active owner")
             index = read_active_index(audio, credential, expected_tracks=names)
-            yield audio, index
+            if self.edit is None or self.edit.track != "vocal":
+                yield audio, index
+                return
+            instance = getattr(current, "instance_id", "")
+            directory = getattr(current, "_directory_identity", None)
+            audio_identity = getattr(audio, "identity", None)
+            # These are from the already pinned store snapshot, not a request path.
+            if instance and directory is not None and audio_identity is not None:
+                self._chord_cache_project = (instance, directory, audio_identity)
+            try:
+                yield audio, index
+            finally:
+                self._chord_cache_project = None
 
     def accept_alias(self, credential, owner, dry_vocal=None):
         if (self.edit is not None or self.owner is not None
