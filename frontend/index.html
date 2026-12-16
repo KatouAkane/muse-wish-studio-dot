@@ -493,8 +493,19 @@
               <output id="lane-value"></output>
               <button id="lane-reset" type="button">重置本轨包络</button>
             </div>
+            <div class="lane-tools" role="group" aria-label="卷帘音符录入">
+              <button id="note-input-keys" type="button" aria-pressed="false">电脑键盘</button>
+              <button id="note-input-midi" type="button" aria-pressed="false">连接 / 断开 MIDI</button>
+              <select id="note-input-port" aria-label="MIDI 输入设备" hidden disabled></select>
+              <button id="note-input-start" type="button" disabled>开始录入</button>
+              <button id="note-input-stop" type="button" disabled>停止</button>
+              <button id="note-input-keep" type="button" disabled>保留音符</button>
+              <button id="note-input-discard" type="button" disabled>放弃</button>
+              <output id="note-input-status" role="status" data-phase="idle"></output>
+              <small id="note-input-help">卷帘聚焦后，Z S X D C V G B H N J M / Q 2 W 3 E R 5 T 6 Y 7 U 可试音。仅在点「保留音符」后写入。</small>
+            </div>
             <div class="piano-roll-canvas-wrap" id="piano-roll-wrap">
-              <canvas id="piano-roll-canvas" width="960" height="270"></canvas>
+              <canvas id="piano-roll-canvas" width="960" height="270" tabindex="0" aria-label="钢琴卷帘" aria-describedby="note-input-help"></canvas>
               <canvas id="velocity-lane" height="56" aria-label="拖动涂抹力度 1–127"></canvas>
             </div>
           </div>
@@ -883,7 +894,7 @@
   <script defer src="/web_synth.js?v=4.0e"></script>
   <script defer src="/mv_exporter.js?v=4.0d"></script>
   <script defer src="/performance.js?v=4.0d"></script>
-  <script defer src="/studio.js?v=4.0d"></script>
+  <script defer src="/studio.js?v=4.0d-m1-input"></script>
   <dialog id="color-palette" class="detail-panel"></dialog>
   <dialog id="performance-editor" class="detail-panel"></dialog>
   <dialog id="fx-drawer" class="detail-panel"></dialog>
