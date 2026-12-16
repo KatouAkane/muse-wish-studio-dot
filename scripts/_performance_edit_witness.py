@@ -340,6 +340,7 @@ def read_evidence(store, project, qa, names, previous=None):
         "dry_clip_leaves": takes, "dry_owner_schema": version, "dry_borrowed_tracks": borrowed_tracks,
         "dry_borrowed_clips": borrowed_clips, "five_gates_sha256": stable_sha256(gates),
         "five_gates_passed": qa["passed"],
+        "failed_gate_codes": sorted(key.split("_", 1)[0] for key in gates if gates[key]["passed"] is False),
     }, voice
 
 
@@ -449,7 +450,8 @@ def plan_summary(data, phase, elapsed_ns, plan):
             "dry_owner_schema": data["dry_owner_schema"], "dry_borrowed_tracks": data["dry_borrowed_tracks"],
             "dry_borrowed_clips": data["dry_borrowed_clips"],
             "physical_dry_tree_sha256": stable_sha256([data["dry_manifest_hashes"], data["dry_take_hashes"]]),
-            "five_gates": data["five_gates_sha256"], "gates_passed": data["five_gates_passed"]}
+            "five_gates": data["five_gates_sha256"], "gates_passed": data["five_gates_passed"],
+            "failed_gate_codes": data["failed_gate_codes"]}
 
 
 def runtime():
