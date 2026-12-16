@@ -1705,13 +1705,20 @@ def render_blueprint_to_files(
             )
             stem_paths = {}
             with ThreadPoolExecutor(max_workers=4, thread_name_prefix="stem") as pool:
+                # This master stays in the existing private stage. Ordinary
+                # writes still expose it only after all their stems finish.
+                master = (pool.submit(write_wav, output, "master.wav", rendered["master"])
+                          if cache.private_owned_edit() else None)
                 pending = {name: pool.submit(write_wav, stems, f"{name}.wav", samples)
                            for name, samples in rendered["stems"].items()}
                 for i, (name, work) in enumerate(pending.items()):
                     report(.78 + i * .05 / len(pending), f"写入分轨 {name}")
                     work.result()
                     stem_paths[name] = str(out_root / "stems" / f"{name}.wav")
-            write_wav(output, "master.wav", rendered["master"])
+                if master is not None:
+                    master.result()
+            if master is None:
+                write_wav(output, "master.wav", rendered["master"])
 
         game_layer_paths = {}
         if layers is not None:
