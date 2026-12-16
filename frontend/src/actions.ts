@@ -2,7 +2,8 @@
 import type {StudioRuntime} from './runtime.js';
 import type {WireRecord} from './types.js';
 import {buildSandboxProject} from './music.js';
-export function installActions(scope:StudioRuntime):Pick<StudioRuntime,'refreshBootstrap'|'refreshProjectsList'|'selectProject'|'deleteCurrentProject'|'submitWish'|'switchVariant'|'auditionVariant'|'toggleSectionLock'|'rewishSection'|'rerollTrack'|'runProsodyFix'|'syncPatternDsl'|'renderAudio'|'exportBundle'|'uploadStyleDnaFiles'|'submitHumWavBlob'> {
+import {captureStillCurrent,validCapturedNotes,MAX_TRACK_NOTES,type CapturedNote,type CapturePin,type CaptureSaveResult} from './interactions/note-capture.js';
+export function installActions(scope:StudioRuntime):Pick<StudioRuntime,'refreshBootstrap'|'refreshProjectsList'|'selectProject'|'deleteCurrentProject'|'submitWish'|'switchVariant'|'auditionVariant'|'toggleSectionLock'|'rewishSection'|'rerollTrack'|'runProsodyFix'|'syncPatternDsl'|'commitCapturedNotes'|'renderAudio'|'exportBundle'|'uploadStyleDnaFiles'|'submitHumWavBlob'> {
   const {global, synth, state} = scope;
   const emitChange:StudioRuntime['emitChange']=(...args)=>scope.emitChange(...args);
   const getBlueprint:StudioRuntime['getBlueprint']=(...args)=>scope.getBlueprint(...args);
@@ -447,6 +448,38 @@ export function installActions(scope:StudioRuntime):Pick<StudioRuntime,'refreshB
     }
   }
 
+  async function commitCapturedNotes(pin:CapturePin, notes:ReadonlyArray<CapturedNote>):Promise<CaptureSaveResult> {
+    // This path must not flush, materialize a sandbox, or substitute any section.
+    if (!captureStillCurrent(scope,pin,true) || !validCapturedNotes(notes,pin.steps)) return 'stale';
+    const prior=rollEvents(pin.section);
+    if (prior.length+notes.length>MAX_TRACK_NOTES) return 'stale';
+    const merged=[...prior,...notes].sort((a,b)=>a.beat-b.beat);
+    if (pin.sandbox) {
+      if (pin.field) pin.section[pin.field]=merged;
+      else (pin.section.track_notes ??= {})[pin.track]=merged;
+      synth.setBlueprint(getBlueprint());
+      scope.drawPianoRoll();
+      scope.renderPreviewTab();
+      emitChange('note-capture');
+      return 'sandbox';
+    }
+    try {
+      const res=await apiRequest('/api/projects/'+encodeURIComponent(pin.projectId)+'/pattern-sync', {
+        method:'POST',body:{section_id:pin.sectionId,expected_revision:pin.revision,
+          track_name:pin.track,direction:'notes_to_dsl',melody_notes:merged},
+      });
+      const next=res?.project;
+      if (res?.project_id!==pin.projectId || res.section_id!==pin.sectionId || res.track_name!==pin.track ||
+          next?.project_id!==pin.projectId || next.active_variant!==pin.variant || next.revision!==pin.revision+1) return 'unchecked';
+      if (!captureStillCurrent(scope,pin,true)) return 'saved-other-view';
+      applyProjectResponse(res,false);
+      return 'saved';
+    } catch (error) {
+      const code=(error as {status?:number})?.status;
+      return code===409 || code===404 ? 'conflict' : 'unchecked';
+    }
+  }
+
   async function renderAudio(opts:WireRecord = {}) {
     if (!(await ensureSavedBeforeAction("离线渲染", opts))) return { aborted: true, reason: "save_failed" };
     const pid = await ensurePersistedProject();
@@ -594,5 +627,5 @@ export function installActions(scope:StudioRuntime):Pick<StudioRuntime,'refreshB
   }
 
   // ====================================================================
-  return {refreshBootstrap, refreshProjectsList, selectProject, deleteCurrentProject, submitWish, switchVariant, auditionVariant, toggleSectionLock, rewishSection, rerollTrack, runProsodyFix, syncPatternDsl, renderAudio, exportBundle, uploadStyleDnaFiles, submitHumWavBlob};
+  return {refreshBootstrap, refreshProjectsList, selectProject, deleteCurrentProject, submitWish, switchVariant, auditionVariant, toggleSectionLock, rewishSection, rerollTrack, runProsodyFix, syncPatternDsl, commitCapturedNotes, renderAudio, exportBundle, uploadStyleDnaFiles, submitHumWavBlob};
 }
