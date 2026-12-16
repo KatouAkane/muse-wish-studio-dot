@@ -1,6 +1,7 @@
 import type { StudioRuntime } from '../runtime.js';
 import type { InteractionPorts, RollDrag, RollNote, RollMetrics } from './ports.js';
 import type { WireRecord } from '../types.js';
+import { installLiveNoteInput } from './live-note-input.js';
 
 export function installPiano(scope: StudioRuntime): Pick<InteractionPorts, "PIANO_KEY_W" | "rollDrag" | "layers" | "rollTrackName" | "rollEvents" | "getRollMetrics" | "drawPianoRoll" | "setupPianoRollEvents"> {
   const { global, state, synth } = scope;
@@ -222,6 +223,7 @@ export function installPiano(scope: StudioRuntime): Pick<InteractionPorts, "PIAN
   function setupPianoRollEvents() {
     const canvas = byId("piano-roll-canvas");
     if (!canvas) return;
+    installLiveNoteInput(scope,canvas);
 
     function hitTest(ev) {
       const m = getRollMetrics();
