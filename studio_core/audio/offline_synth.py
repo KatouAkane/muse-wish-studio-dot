@@ -1535,16 +1535,21 @@ def render_blueprint_stems_and_master(
     pocket = envelope(raw_stems["vocal"], sr) if blueprint.vocal_gender != "instrumental" else None
 
     def mix_channel(name):
-        raw_buf = raw_stems.pop(name).astype(np.float64,copy=False)
+        raw = raw_stems.pop(name)
         spec = spec_map[name]
 
         def process():
+            nonlocal raw
+            # A pre-fader cache hit never consumes the verified dry samples.
+            raw_buf = raw.astype(np.float64,copy=False)
+            raw = None
             if max(float(raw_buf.max()), -float(raw_buf.min())) < 1e-9:
                 return raw_buf
             ch = process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint)
             return ch
 
         ch = cache.channel(spec, process) if cache else process()
+        del raw  # Release the original immediately on a hit, too.
         from .mix_math import automate_fader
         automate_fader(ch,sr,blueprint,name,copy=False)
         gl, gr = (1.,1.) if blueprint.automation_lanes.get(name,{}).get("pan") else pan_to_stereo_gains(spec.pan)
