@@ -69,7 +69,7 @@ class ExactPeakBounds(unittest.TestCase):
                         self.assertTrue(math.isnan(result))
                     else:
                         self.assertEqual(_bits(result), _bits(expected))
-                    self.assertTrue(any(call.args[1].shape[-1] >= 131072 for call in fir.call_args_list))
+                    self.assertTrue(any(call.args[1].shape[call.kwargs["axis"]] >= 131072 for call in fir.call_args_list))
 
     def test_grouped_multitile_extrema_agree_exactly(self):
         rng = np.random.default_rng(71087)
