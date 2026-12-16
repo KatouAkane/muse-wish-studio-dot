@@ -37,7 +37,7 @@ def float_riff(stamp, sample=.25, second_peak=False):
 
 def row(n, *, elapsed=100_000_000, dry_raw="a", wet="wet"):
     return {"phase": n, "plan": str(n), "wet_wav": wet, "wet_pcm": "pcm", "dry_pcm": "float",
-            "five_gates": "five", "gates_passed": True, "dry_raw": dry_raw,
+            "five_gates": "five", "gates_passed": True, "failed_gate_codes": [], "dry_raw": dry_raw,
             "dry_peak_only_sha": "without-timestamp", "elapsed_ns": elapsed, "runtime": {"seed": "42"},
             "dry_owner_schema": None, "dry_borrowed_tracks": 0, "dry_borrowed_clips": 0,
             "physical_dry_tree_sha256": "physical-bytes-read"}
@@ -126,6 +126,7 @@ class TestG6Judge(unittest.TestCase):
 
     def test_paired_ordinal_balance_and_same_upload_bytes(self):
         observed = []
+        fail_at = None
 
         class FakeWorker:
             def __init__(self, role):
@@ -138,6 +139,8 @@ class TestG6Judge(unittest.TestCase):
                     return {"input_sha": str(kw["n"])}
                 observed.append((kw["n"], self.role, kw["input_sha"]))
                 answer = row(kw["n"], dry_raw=self.role)
+                if kw["n"] == fail_at:
+                    answer.update(failed_gate_codes=["G5"], gates_passed=False)
                 if self.role == "candidate":
                     answer.update(dry_owner_schema=1, dry_borrowed_tracks=8, elapsed_ns=90_000_000)
                 return answer
@@ -169,6 +172,18 @@ class TestG6Judge(unittest.TestCase):
             first.append(pair[0][1])
         self.assertEqual(first.count("control"), 12)
         self.assertEqual(first.count("candidate"), 12)
+        self.assertEqual(result["matched_gate_nonpass"], [])
+
+        fail_at = 7
+        with patch.object(judge, "worker", worker):
+            failed = judge.pair_mode(None, None, "punch", 0)
+        self.assertTrue(failed["median_gain_ge_five_percent"])
+        self.assertFalse(failed["ratchet_eligible_for_this_mode"])
+        self.assertEqual(failed["matched_gate_nonpass"],
+                         [{"phase": "timed", "ordinal": 7, "failed_gate_codes": ["G5"]}])
+        wrong = {**row(1), "gates_passed": False, "failed_gate_codes": ["G6"]}
+        with self.assertRaisesRegex(judge.JudgeError, "paired fixed gate codes disagree"):
+            judge.compare_pair(wrong, wrong)
 
     def test_versioned_physical_observer_rejects_changed_borrowed_bytes(self):
         old_id, new_id = "gen_20261216_120000_aaaaaaaa", "gen_20261216_120001_bbbbbbbb"
