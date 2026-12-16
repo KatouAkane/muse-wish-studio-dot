@@ -34,4 +34,57 @@ jobs:
           node-version: "22"
       - run: python3 -m pip install --upgrade pip fastapi uvicorn python-multipart numpy scipy soundfile pypinyin httpx
       - run: npm ci --prefix plugin
+      - name: Materialize the fixed G1 control for authorized Ratchet refs
+        if: >-
+          github.repository == 'KatouAkane/muse-wish-studio-dot' &&
+          ((github.event_name == 'push' && contains(fromJSON('["dot/g3-ratchet-r2-base","dot/g3-ratchet-r2-native","dot/g3-ratchet-r2-qa","dot/g3-ratchet-r2-io"]'), github.ref_name)) ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["dot/g3-ratchet-r2-base","dot/g3-ratchet-r2-native","dot/g3-ratchet-r2-qa","dot/g3-ratchet-r2-io"]'), github.head_ref)))
+        env:
+          RAT_REF: ${{ github.head_ref || github.ref_name }}
+          RAT_TRIAL_PUSH: ${{ github.event_name == 'push' && contains(fromJSON('["dot/g3-ratchet-r2-native","dot/g3-ratchet-r2-qa","dot/g3-ratchet-r2-io"]'), github.ref_name) }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          origin=$(git remote get-url --all origin 2>/dev/null)
+          case "$origin" in
+            'https://github.com/KatouAkane/muse-wish-studio-dot'|'https://github.com/KatouAkane/muse-wish-studio-dot.git') ;;
+            *) echo 'Unapproved benchmark Git origin.' >&2; exit 1 ;;
+          esac
+          case "$RAT_REF" in
+            dot/g3-ratchet-r2-base|dot/g3-ratchet-r2-native|dot/g3-ratchet-r2-qa|dot/g3-ratchet-r2-io) ;;
+            *) echo 'Unapproved benchmark branch.' >&2; exit 1 ;;
+          esac
+          [[ $(git rev-parse --show-toplevel 2>/dev/null) == "$GITHUB_WORKSPACE" ]]
+          fetch_exact() {
+            if ! git -c credential.helper= -c http.extraheader= -c http.https://github.com/.extraheader= \
+              fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head --depth="$1" origin "$2" >/dev/null 2>&1; then
+              echo 'Unable to fetch approved immutable benchmark object.' >&2
+              exit 1
+            fi
+          }
+          g1=273b6ec3a3ffbcf853f665abe277986f0f1fbb1f
+          control=ffbbe7c55e1f0405f012408ea27c6a99dcc0e8ce
+          if [[ "$RAT_TRIAL_PUSH" == true ]]; then
+            case "$RAT_REF" in
+              dot/g3-ratchet-r2-native|dot/g3-ratchet-r2-qa|dot/g3-ratchet-r2-io) ;;
+              *) echo 'Unapproved Ratchet trial branch.' >&2; exit 1 ;;
+            esac
+            [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+            fetch_exact 32 "$GITHUB_SHA"
+            if ! git cat-file -e "$control^{commit}" 2>/dev/null; then fetch_exact 1 "$control"; fi
+            [[ $(git rev-parse --verify "$control^{commit}" 2>/dev/null) == "$control" ]]
+            git merge-base --is-ancestor "$control" "$GITHUB_SHA" 2>/dev/null
+          fi
+          if ! git cat-file -e "$g1^{commit}" 2>/dev/null; then fetch_exact 1 "$g1"; fi
+          [[ $(git rev-parse --verify "$g1^{commit}" 2>/dev/null) == "$g1" ]]
+          echo 'Pinned G1 benchmark control verified.'
       - run: python3 -B scripts/check_portable.py
+      - name: Referee experimental pushes on the same runner
+        if: >-
+          github.repository == 'KatouAkane/muse-wish-studio-dot' && github.event_name == 'push' &&
+          contains(fromJSON('["dot/g3-ratchet-r2-native","dot/g3-ratchet-r2-qa","dot/g3-ratchet-r2-io"]'), github.ref_name)
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse --verify HEAD:scripts/benchmark_remix_ratchet.py 2>/dev/null) == 'd84253dbafc653be59d86f5bd57617792460ff4f' ]]
+          python3 -B scripts/benchmark_remix_ratchet.py --candidate "$GITHUB_SHA"
