@@ -87,8 +87,7 @@ export type CaptureSaveResult = 'saved'|'sandbox'|'stale'|'conflict'|'unchecked'
 function scopeMatches(scope:StudioRuntime, project:Project, section:Section, ignoreOwnBusy:boolean): boolean {
   if ((!ignoreOwnBusy && scope.state.busy) || scope.state.jobPending || scope.rollDrag.mode ||
       scope.state.activeTab !== 'pianoroll' || scope.state.activeSectionId !== section.id ||
-      scope.state.currentProject !== project || section.locked ||
-      scope.global.document.hidden) return false;
+      scope.state.currentProject !== project || section.locked) return false;
   const save=scope.getPendingSaveState();
   return !save.dirty && !save.patch && !save.hasConflict && !save.hasInFlight && !scope._resolveInFlight;
 }
