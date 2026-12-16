@@ -331,6 +331,12 @@ class DryCache:
                 track.pop(key, None)
         self.key = _hash(_encode(["dry-v3", matrix, rate, swing, tts]))
 
+    def private_owned_edit(self):
+        """Whether this cache just verified an edit in the worker's private stage."""
+        run = _ownership.get()
+        return bool(self.hit and run is not None and run.edit is not None and run.final
+                    and self.dry_generation == run.owner == run.final)
+
     def restore(self, names, frames):
         if self.replacement:
             return self.replacement
