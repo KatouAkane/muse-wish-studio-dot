@@ -18,11 +18,12 @@ import io
 import json
 import os
 import re
+import sys
 import uuid
 import zipfile
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import soundfile as sf
 
@@ -71,12 +72,16 @@ class QAEvaluationError(RuntimeError):
     """Raised when deterministic 4-Gate QA fails with an unexpected I/O or runtime exception."""
 
 
-def _inspect_wav_digest(root_dir: Path, rel_path: str, *, directory=None) -> dict[str, Any]:
+def _inspect_wav_digest(
+    root_dir: Path, rel_path: str, *, directory=None, stream_canonical: bool = False,
+) -> dict[str, Any]:
     """Reads WAV header metadata and SHA-256 digest through a single verified handle."""
     if directory is None:
         raw = safe_read_bytes(root_dir, rel_path)
     else:
         with open_session_file(directory, rel_path) as stream:
+            if stream_canonical:
+                return _read_staged_wav_digest(stream, rel_path, True)
             raw = read_for_digest(stream)
     return _wav_digest(raw, rel_path)
 
@@ -90,14 +95,52 @@ def _wav_digest(raw, rel_path):
     else:
         info = sf.info(io.BytesIO(raw))
         rate, frames, channels = int(info.samplerate), int(info.frames), int(info.channels)
+    return _wav_digest_record(sha256_bytes(raw), len(raw), rate, frames, channels)
+
+
+def _wav_digest_record(sha: str, size: int, rate: int, frames: int, channels: int) -> dict[str, Any]:
     return {
-        "sha256": sha256_bytes(raw),
-        "bytes": len(raw),
+        "sha256": sha,
+        "bytes": size,
         "sample_rate": rate,
         "frames": frames,
         "channels": channels,
         "duration_sec": round(float(frames) / max(1, rate), 4),
     }
+
+
+def _read_staged_wav_digest(stream: BinaryIO, rel_path: str, stream_canonical: bool) -> dict[str, Any]:
+    """Hash a pinned, fully staged canonical WAV from disk in bounded chunks."""
+    if not stream_canonical:
+        return _wav_digest(read_for_digest(stream), rel_path)
+    size = os.fstat(stream.fileno()).st_size
+    if size < 44:
+        return _wav_digest(read_for_digest(stream), rel_path)
+    header = stream.read(44)
+    if len(header) != 44:
+        raise ValueError("Audio file length changed")
+    fmt = canonical_pcm16_info(header) if header[:4] == b"RIFF" and header[8:12] == b"WAVE" else None
+    if fmt is None or fmt[1] != size - 44:
+        # All other envelopes remain under the old WAV parser, using the same handle.
+        stream.seek(0)
+        raw = read_for_digest(stream)
+        if len(raw) != size or raw[:44] != header:
+            raise ValueError("Audio file length changed")
+        return _wav_digest(raw, rel_path)
+
+    rate, payload = fmt
+    sha = hashlib.sha256(header)
+    block = memoryview(bytearray(min(256 << 10, payload)))
+    left = payload
+    while left:
+        chunk = block[:min(len(block), left)]
+        if stream.readinto(chunk) != len(chunk):
+            raise ValueError("Audio file length changed")
+        sha.update(chunk)
+        left -= len(chunk)
+    if stream.read(1) or os.fstat(stream.fileno()).st_size != size:
+        raise ValueError("Audio file length changed")
+    return _wav_digest_record(sha.hexdigest(), size, rate, payload // 4, 2)
 
 
 def build_render_credential(
@@ -111,8 +154,10 @@ def build_render_credential(
     generation_id: str = "",
     active_variant: str = "A",
     provenance: dict[str, Any] | None = None,
+    stream_canonical_wavs: bool = False,
 ) -> dict[str, Any]:
     """Builds a verifiable render credential binding blueprint, engine, sample rate, and WAV SHA-256 digests."""
+    stream_canonical = stream_canonical_wavs and sys.platform == "linux"
     root = Path(os.path.abspath(audio_dir))
     # One validated handle tree, including the manifest write. No per-track
     # absolute path probes or second opens after checking a directory entry.
@@ -131,11 +176,13 @@ def build_render_credential(
             size = max(1, os.fstat(stream.fileno()).st_size)
             workers = min(10, max(1, (128 << 20) // size))
             submit = stack.enter_context(file_batch(workers))
-            master = submit(lambda: _wav_digest(read_for_digest(stream), "master.wav"))
+            master = submit(_read_staged_wav_digest, stream, "master.wav", stream_canonical)
 
             def inspect(parent, name):
                 try:
-                    return _inspect_wav_digest(root, name + ".wav", directory=parent)
+                    return _inspect_wav_digest(
+                        root, name + ".wav", directory=parent, stream_canonical=stream_canonical,
+                    )
                 except FileNotFoundError:
                     return None
 
