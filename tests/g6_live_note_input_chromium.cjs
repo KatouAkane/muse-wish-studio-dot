@@ -3,7 +3,7 @@
 const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
 const {once}=require('node:events');
-const {mkdtempSync,readFileSync,rmSync}=require('node:fs');
+const {existsSync,mkdtempSync,readFileSync,rmSync}=require('node:fs');
 const {createServer}=require('node:http');
 const {tmpdir}=require('node:os');
 const {join,resolve}=require('node:path');
@@ -113,8 +113,9 @@ async function run(){
   server.listen(0,'127.0.0.1');await once(server,'listening');
   const app='http://127.0.0.1:'+server.address().port;
   chrome=spawn(chromeExecutable,['--headless=new','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking',
-    '--disable-component-update','--no-first-run','--no-default-browser-check','--mute-audio',
-    '--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore'});
+    '--disable-component-update','--disable-breakpad','--disable-crash-reporter','--no-first-run','--no-default-browser-check','--mute-audio',
+    '--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],
+    {stdio:'ignore',detached:process.platform!=='win32'});
   let startError;chrome.on('error',err=>{startError=err;});
   const target=await poll(async()=>{
     if(startError)throw startError;
@@ -205,13 +206,43 @@ async function run(){
   console.log('G6_NOTE_BROWSER_PASS: real served IIFE, trusted clicks/two keyboard rows, synthetic MIDI, pinned 6/8 Keep, lock, stale, 409, late response; no hardware or provider');
 }
 
-run().catch(error=>{console.error('phase='+phase,error);process.exitCode=1;}).finally(async()=>{
-  if(sock?.readyState===WebSocket.OPEN) await cdp('Browser.close').catch(()=>{});
-  sock?.close();
-  if(chrome&&chrome.exitCode===null&&chrome.signalCode===null){
-    chrome.kill();await Promise.race([once(chrome,'exit'),sleep(3000)]);
-    if(chrome.exitCode===null&&chrome.signalCode===null){chrome.kill('SIGKILL');await Promise.race([once(chrome,'exit'),sleep(2000)]);}
+function chromeRunning(){return Boolean(chrome?.pid&&chrome.exitCode===null&&chrome.signalCode===null);}
+function terminateFixtureBrowser(signal){
+  if(!chrome?.pid)return;
+  try{
+    // POSIX spawn above gives this fixture its own process group, including helpers.
+    if(process.platform!=='win32')process.kill(-chrome.pid,signal);
+    else if(chromeRunning())chrome.kill(signal);
+  }catch(err){if(err.code!=='ESRCH')throw err;}
+}
+async function waitForChromeExit(ms){
+  if(chromeRunning())await Promise.race([once(chrome,'exit'),sleep(ms)]);
+}
+async function deleteOnlyFixtureProfile(){
+  const transient=new Set(['EBUSY','ENOTEMPTY','EACCES','EPERM']);
+  let error;
+  for(let attempt=0;attempt<16;attempt++){
+    try{
+      rmSync(profile,{force:true,recursive:true});
+      await sleep(180);
+      if(!existsSync(profile))return;
+      error=Error('Fixture Chrome recreated its temporary profile');
+    }catch(err){if(!transient.has(err.code))throw err;error=err;}
+    if(attempt===2)terminateFixtureBrowser('SIGTERM');
+    if(attempt===7)terminateFixtureBrowser('SIGKILL');
+    await sleep(250+attempt*35);
   }
+  throw error;
+}
+run().catch(error=>{console.error('phase='+phase,error);process.exitCode=1;}).finally(async()=>{
+  if(sock?.readyState===WebSocket.OPEN){
+    void cdp('Browser.close').catch(()=>{});
+    await waitForChromeExit(5500);
+  }
+  sock?.close();
+  if(chromeRunning()){terminateFixtureBrowser('SIGTERM');await waitForChromeExit(2500);}
+  if(chromeRunning()){terminateFixtureBrowser('SIGKILL');await waitForChromeExit(1500);}
+  if(chromeRunning())throw Error('Fixture Chrome did not exit');
   if(server.listening){server.closeAllConnections();await new Promise(accept=>server.close(accept));}
-  rmSync(profile,{force:true,recursive:true,maxRetries:12,retryDelay:125});
+  await deleteOnlyFixtureProfile();
 }).catch(error=>{console.error(error);process.exitCode=1;});
