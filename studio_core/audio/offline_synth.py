@@ -38,6 +38,7 @@ from ..safe_fs import directory_session, write_session_file
 from ..job_progress import report
 from .remix import DryCache, remix_source
 from .mix_math import drive, pcm16, stereo_filter, vector_peak
+from .peak_bounds import bounded_peak
 from .vocal_guide import synthesize_vocal_guide_stem, synthesize_formant_note
 from .sample_engine import SampleEngine, choke
 from ..instrument_catalog import GM_DRUM_NOTE_MAP
@@ -1111,9 +1112,9 @@ def true_peak_4x(stereo: np.ndarray) -> float:
     if accelerated is not None:
         return accelerated
     size = 131072
-    def peak(pos):
+    def peak(pos, tile=size):
         start = max(0, pos - 10)
-        end = min(len(stereo), pos + size)
+        end = min(len(stereo), pos + tile)
         offset = 40 + 4 * (pos - start)
         stop = offset + 4 * (end - pos)
         if stereo.ndim == 2 and stereo.shape[1] == 2 and stereo.dtype == np.float64:
@@ -1126,6 +1127,9 @@ def true_peak_4x(stereo: np.ndarray) -> float:
             raw = signal.upfirdn(_PEAK_FIR, stereo[start:end + 10], up=4, axis=0)
             samples = raw[offset:stop]
         return max(float(samples.max()), -float(samples.min()))
+    bounded = bounded_peak(stereo, _PEAK_FIR, peak)
+    if bounded is not None:
+        return bounded
     if len(stereo) <= size:
         return peak(0)
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="peak") as pool:
