@@ -1,4 +1,7 @@
 """Linked stereo detection and gain control."""
+from dataclasses import dataclass
+from typing import Callable
+
 import numpy as np
 from scipy import signal
 from .mix_math import _library, _real_stereo, _stereo, stereo_filter
@@ -96,8 +99,21 @@ def wide_pocket_eq(x: np.ndarray, sr: int, env: np.ndarray | None, amount: float
     return out
 
 
-def process_strip(raw,sr,spec,kicks,pocket,bp=None, *, wide_chord_pocket=False):
-    from .offline_synth import apply_three_band_eq, apply_sidechain_ducking
+@dataclass(frozen=True, slots=True)
+class _ChordPrefix:
+    channel: np.ndarray | None
+    band: np.ndarray | None
+
+    @property
+    def nbytes(self) -> int:
+        return sum(x.nbytes for x in (self.channel, self.band) if x is not None)
+
+
+_ChordPrefixLookup = Callable[[Callable[[], _ChordPrefix]], _ChordPrefix]
+
+
+def _pre_pocket_strip(raw,sr,spec):
+    from .offline_synth import apply_three_band_eq
     ch = apply_three_band_eq(raw,sr,spec.eq_low_db,spec.eq_mid_db,spec.eq_high_db)
     if spec.role in ("vocal","harmony") and sr > 12500 and spec.deesser_amount:
         band = signal.butter(1,[5500,min(9000,sr*.46)],btype="bandpass",fs=sr,output="sos")
@@ -111,12 +127,34 @@ def process_strip(raw,sr,spec,kicks,pocket,bp=None, *, wide_chord_pocket=False):
         if ch is raw:
             ch = raw.copy()
         _apply_gain(ch, gain, step)
+    return ch
+
+
+def _chord_band(ch, sr):
+    coefficients = signal.butter(1, [1200,3200], btype="bandpass",fs=sr,output="sos")
+    return stereo_filter(coefficients, ch)
+
+
+def process_strip(raw,sr,spec,kicks,pocket,bp=None, *, wide_chord_pocket=False, chord_prefix: _ChordPrefixLookup | None = None):
+    from .offline_synth import apply_sidechain_ducking
     if wide_chord_pocket:
         if spec.name != "chords" or spec.role != "chords":
             raise ValueError("Wide vocal pocket is restricted to canonical chords")
-        ch = wide_pocket_eq(ch,sr,pocket,spec.vocal_pocket_duck)
-    elif spec.role in ("chords","rhythm","arp"):
-        ch = pocket_eq(ch,sr,pocket,spec.vocal_pocket_duck)
+        ch = wide_pocket_eq(_pre_pocket_strip(raw, sr, spec), sr, pocket, spec.vocal_pocket_duck)
+    elif chord_prefix is not None and spec.name == spec.role == "chords" and pocket is not None and spec.vocal_pocket_duck:
+        def build():
+            ch = _pre_pocket_strip(raw,sr,spec)
+            return _ChordPrefix(ch, _chord_band(ch,sr))
+
+        cached = chord_prefix(build)
+        ch = cached.channel if cached.channel is not None else _pre_pocket_strip(raw,sr,spec)
+        b = cached.band if cached.band is not None else _chord_band(ch,sr)
+        depth = (1-10**(-(1.5+2*spec.vocal_pocket_duck)/20))*np.clip(pocket*18,0,1)
+        ch = ch-b*depth[:,None]
+    else:
+        ch = _pre_pocket_strip(raw,sr,spec)
+        if spec.role in ("chords","rhythm","arp"):
+            ch = pocket_eq(ch,sr,pocket,spec.vocal_pocket_duck)
     from .automation import effects
     ch = effects(ch,sr,bp,spec.name,spec.reverb_send,spec.reverb_predelay_ms)
     if spec.role not in ("drums","perc") and spec.sidechain_duck > 0:

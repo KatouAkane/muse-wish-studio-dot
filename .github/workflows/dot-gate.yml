@@ -91,3 +91,40 @@ jobs:
         run: python3 -I -B scripts/benchmark_edit_v50.py
       - name: Locate G5 retune discontinuity on separate synthetic replay
         run: python3 -I -B scripts/benchmark_edit_v50.py --diagnose-g5
+
+  edit-v50-r3-paired:
+    name: G11 v5.0 R3 controlled paired observation
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dot/g11-v50-r3-trial'
+    needs: portable-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: python3 -m pip install --upgrade pip fastapi uvicorn python-multipart numpy scipy soundfile pypinyin httpx
+      - name: Compare release-verified quality control and its exact R3 child
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$GITHUB_SHA"
+          [[ "$head" =~ ^[0-9a-f]{40}$ && "$(git rev-parse --verify HEAD)" == "$head" ]]
+          base="3d8e6e658578426fc0cc32f81b0a1026970c94c1"
+          [[ "$(git rev-parse --verify 'refs/remotes/origin/dot/g11-muse-v500-release^{commit}')" == "$base" ]]
+          [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != "$head" && "$(git rev-parse --verify HEAD^)" == "$base" ]]
+          [[ -z "$(git status --porcelain --untracked-files=all)" ]]
+          tmp="$(mktemp -d "$RUNNER_TEMP/muse-v50-pair.XXXXXXXX")"
+          cleanup() {
+            git worktree remove "$tmp/candidate" 2>/dev/null || true
+            git worktree remove "$tmp/control" 2>/dev/null || true
+            rmdir "$tmp" || true
+          }
+          trap cleanup EXIT
+          git -c core.hooksPath=/dev/null worktree add --quiet --detach "$tmp/control" "$base"
+          git -c core.hooksPath=/dev/null worktree add --quiet --detach "$tmp/candidate" "$head"
+          python3 -I -B "$tmp/candidate/scripts/_benchmark_edit_v50_paired.py" --pair "$tmp/control" "$base" "$head"

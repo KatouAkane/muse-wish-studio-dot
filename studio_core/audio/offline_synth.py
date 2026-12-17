@@ -1552,6 +1552,11 @@ def render_blueprint_stems_and_master(
             if wide:
                 return process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint,
                                      wide_chord_pocket=True)
+            if cache is not None and name == "chords":
+                prefix = cache._chord_prefix_for(raw_buf, spec, pocket)
+                if prefix is not None:
+                    return process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint,
+                                         chord_prefix=prefix)
             return process_strip(raw_buf, sr, spec, kick_onsets_sorted, pocket, blueprint)
 
         # Never read or populate the shared legacy chord pre-fader FX entry.
